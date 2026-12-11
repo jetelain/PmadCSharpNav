@@ -80,27 +80,7 @@ public static class DefinitionCommand
             }
             catch (NavClientException ex)
             {
-                if (format.Equals("json", StringComparison.OrdinalIgnoreCase))
-                {
-                    var relCandidates = ex.Candidates?.Select(c => c with { DefinedIn = PathHelper.MakeRelative(c.DefinedIn) }).ToList();
-                    var errResponse = new ErrorResponse(Error: ex.Code, Message: ex.Message, Code: ex.Code, Candidates: relCandidates);
-                    Console.WriteLine(NavJsonSerializer.Serialize(errResponse));
-                }
-                else
-                {
-                    await Console.Error.WriteLineAsync($"{theme.Error($"Error [{ex.Code}]:")} {ex.Message}");
-                    if (ex.Candidates != null && ex.Candidates.Count > 0)
-                    {
-                        await Console.Error.WriteLineAsync(theme.Bold("Matching candidates:"));
-                        foreach (var c in ex.Candidates)
-                        {
-                            var relDef = PathHelper.MakeRelative(c.DefinedIn);
-                            var loc = relDef != null ? $" ({theme.Location(relDef)}:{c.Line})" : "";
-                            var id = c.SymbolId != null ? $" [ID: {theme.Dim(c.SymbolId)}]" : "";
-                            await Console.Error.WriteLineAsync($"  - {theme.Symbol(c.Signature)}{loc}{id}");
-                        }
-                    }
-                }
+                await OutputFormatter.WriteNavClientErrorAsync(ex, format, theme, includeRelativeCandidates: true);
                 return 1;
             }
             catch (Exception ex)

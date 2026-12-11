@@ -17,6 +17,10 @@ public static class InspectCommand
         var accessOption = new Option<string>("--access") { Description = "Filter by minimum accessibility: public (default), internal, private, or all", DefaultValueFactory = _ => "public" };
         var limitOption = new Option<int>("--limit") { Description = "Maximum number of members to return", DefaultValueFactory = _ => NavConstants.DefaultLimit };
         var offsetOption = new Option<int>("--offset") { Description = "Offset for pagination", DefaultValueFactory = _ => 0 };
+        var assemblyOption = new Option<string?>("--assembly") { Description = "Filter to a specific assembly name (also probes NUGET_PACKAGES offline)" };
+        var packageOption = new Option<string?>("--package") { Description = "NuGet package to inspect, backed by NUGET_PACKAGES offline cache or NuGet feeds (e.g. MediatR@12.4.1)" };
+        var packageVersionOption = new Option<string?>("--package-version") { Description = "Explicit NuGet package version (alternative to inline @version)" };
+        var nugetSourceOption = new Option<string?>("--nuget-source") { Description = "NuGet feed URL, directory, or configured source name" };
 
         var cmd = new Command("inspect", "Inspect type members, constructors, properties, methods, and hierarchy");
         cmd.Aliases.Add("explore");
@@ -30,6 +34,10 @@ public static class InspectCommand
         cmd.Add(accessOption);
         cmd.Add(limitOption);
         cmd.Add(offsetOption);
+        cmd.Add(assemblyOption);
+        cmd.Add(packageOption);
+        cmd.Add(packageVersionOption);
+        cmd.Add(nugetSourceOption);
 
         cmd.SetAction(async (parseResult, ct) =>
         {
@@ -41,6 +49,10 @@ public static class InspectCommand
             var access = parseResult.GetValue(accessOption) ?? "public";
             var limit = parseResult.GetValue(limitOption);
             var offset = parseResult.GetValue(offsetOption);
+            var assembly = parseResult.GetValue(assemblyOption);
+            var package = parseResult.GetValue(packageOption);
+            var packageVersion = parseResult.GetValue(packageVersionOption);
+            var nugetSource = parseResult.GetValue(nugetSourceOption);
 
             var specifiedSolution = parseResult.GetValue(globals.SolutionOption);
             var framework = parseResult.GetValue(globals.FrameworkOption);
@@ -49,15 +61,35 @@ public static class InspectCommand
             var useColor = ConsoleColorizer.ShouldUseColor(noColor);
             var theme = useColor ? ColorTheme.Default : ColorTheme.None;
 
-            if (string.IsNullOrWhiteSpace(typeName) && string.IsNullOrWhiteSpace(file))
+            var hasPackage = !string.IsNullOrWhiteSpace(package);
+            if (!hasPackage && (!string.IsNullOrWhiteSpace(packageVersion) || !string.IsNullOrWhiteSpace(nugetSource)))
             {
-                await Console.Error.WriteLineAsync($"{theme.Error("Error:")} Either --type or --file must be specified.");
+                await OutputFormatter.WriteLocalErrorAsync("INVALID_REQUEST", "--package-version and --nuget-source require --package.", format, theme);
+                return 1;
+            }
+
+            if (hasPackage && string.IsNullOrWhiteSpace(typeName))
+            {
+                await OutputFormatter.WriteLocalErrorAsync("INVALID_REQUEST", "--type must be specified when using --package.", format, theme);
+                return 1;
+            }
+
+            if (hasPackage && !string.IsNullOrWhiteSpace(file))
+            {
+                await OutputFormatter.WriteLocalErrorAsync("INVALID_REQUEST", "--package cannot be combined with --file.", format, theme);
+                return 1;
+            }
+
+            if (!hasPackage && string.IsNullOrWhiteSpace(typeName) && string.IsNullOrWhiteSpace(file))
+            {
+                await OutputFormatter.WriteLocalErrorAsync("INVALID_REQUEST", "Either --type or --file must be specified.", format, theme);
                 return 1;
             }
 
             try
             {
-                var solutionPath = NavDaemonClient.ResolveSolutionPath(specifiedSolution);
+                var allowStandalone = hasPackage || (!string.IsNullOrWhiteSpace(typeName) && string.IsNullOrWhiteSpace(file));
+                var solutionPath = NavDaemonClient.ResolveSolutionPath(specifiedSolution, allowStandalone: allowStandalone);
                 var req = new ExploreTypeRequest(
                     Type: typeName,
                     File: file != null ? Path.GetFullPath(file) : null,
@@ -67,7 +99,12 @@ public static class InspectCommand
                     Access: access,
                     Framework: framework,
                     Limit: limit,
-                    Offset: offset);
+                    Offset: offset,
+                    Package: package,
+                    NuGetSource: nugetSource,
+                    WorkingDirectory: Directory.GetCurrentDirectory(),
+                    Assembly: assembly,
+                    PackageVersion: packageVersion);
 
                 var response = await client.PostAsync<ExploreTypeRequest, ExploreTypeResponse>(
                     solutionPath, "/api/explore", req, ct);
@@ -78,15 +115,7 @@ public static class InspectCommand
             }
             catch (NavClientException ex)
             {
-                if (format.Equals("json", StringComparison.OrdinalIgnoreCase))
-                {
-                    var errResponse = new ErrorResponse(Error: ex.Code, Message: ex.Message, Code: ex.Code, Candidates: ex.Candidates);
-                    Console.WriteLine(NavJsonSerializer.Serialize(errResponse));
-                }
-                else
-                {
-                    await Console.Error.WriteLineAsync($"{theme.Error($"Error [{ex.Code}]:")} {ex.Message}");
-                }
+                await OutputFormatter.WriteNavClientErrorAsync(ex, format, theme);
                 return 1;
             }
             catch (Exception ex)

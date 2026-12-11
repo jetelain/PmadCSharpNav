@@ -27,24 +27,39 @@ public sealed class RoslynTypeExplorer : ITypeExplorer
             typeName = typeName[2..].Trim().TrimEnd('?');
         }
 
+        var cleanAssemblyFilter = NormalizeAssemblyFilter(options.Assembly);
         var roslynSnapshot = (RoslynWorkspaceSnapshot)snapshot;
         INamedTypeSymbol? foundType = null;
 
         foreach (var project in roslynSnapshot.Solution.Projects)
         {
+            if (cleanAssemblyFilter != null &&
+                !string.Equals(project.AssemblyName, cleanAssemblyFilter, StringComparison.OrdinalIgnoreCase))
+            {
+                continue;
+            }
+
             var compilation = await roslynSnapshot.GetCompilationAsync(project.Id, ct);
             if (compilation == null) continue;
 
             // Try exact metadata name lookup
-            foundType = compilation.GetTypeByMetadataName(typeName);
-            if (foundType != null) break;
+            var direct = compilation.GetTypeByMetadataName(typeName);
+            if (direct != null && (cleanAssemblyFilter == null || string.Equals(direct.ContainingAssembly?.Name, cleanAssemblyFilter, StringComparison.OrdinalIgnoreCase)))
+            {
+                foundType = direct;
+                break;
+            }
 
             // If generic, try normalizing to arity notation
             var cleanTypeName = NormalizeTypeNameForMetadata(typeName);
             if (cleanTypeName != typeName)
             {
-                foundType = compilation.GetTypeByMetadataName(cleanTypeName);
-                if (foundType != null) break;
+                var genericDirect = compilation.GetTypeByMetadataName(cleanTypeName);
+                if (genericDirect != null && (cleanAssemblyFilter == null || string.Equals(genericDirect.ContainingAssembly?.Name, cleanAssemblyFilter, StringComparison.OrdinalIgnoreCase)))
+                {
+                    foundType = genericDirect;
+                    break;
+                }
             }
 
             // Try finding by simple name in source declarations
@@ -80,7 +95,7 @@ public sealed class RoslynTypeExplorer : ITypeExplorer
                 var compilation = await roslynSnapshot.GetCompilationAsync(project.Id, ct);
                 if (compilation == null) continue;
 
-                foundType = FindExternalType(compilation, typeName);
+                foundType = FindExternalType(compilation, typeName, cleanAssemblyFilter);
                 if (foundType != null) break;
             }
         }
@@ -88,6 +103,269 @@ public sealed class RoslynTypeExplorer : ITypeExplorer
         if (foundType == null) return null;
 
         return BuildExplorationResult(foundType, options);
+    }
+
+    public Task<TypeExplorationResult?> ExploreTypeInPackageAsync(
+        ResolvedNuGetPackage package,
+        string typeName,
+        ExploreOptions options,
+        CancellationToken ct = default)
+    {
+        ct.ThrowIfCancellationRequested();
+
+        var normalizedInput = NormalizeInputTypeName(typeName);
+        if (string.IsNullOrWhiteSpace(normalizedInput))
+        {
+            return Task.FromResult<TypeExplorationResult?>(null);
+        }
+
+        var cleanAssemblyFilter = NormalizeAssemblyFilter(options.Assembly);
+        var context = AdHocPackageCompilationFactory.Create(package);
+        var cleanTypeName = NormalizeTypeNameForMetadata(normalizedInput);
+
+        var primaryAssemblies = context.PrimaryReferences
+            .Select(r => context.Compilation.GetAssemblyOrModuleSymbol(r.Reference))
+            .OfType<IAssemblySymbol>()
+            .Where(a => cleanAssemblyFilter == null || string.Equals(a.Name, cleanAssemblyFilter, StringComparison.OrdinalIgnoreCase))
+            .ToList();
+
+        var depAssemblies = context.DependencyReferences
+            .Select(r => context.Compilation.GetAssemblyOrModuleSymbol(r.Reference))
+            .OfType<IAssemblySymbol>()
+            .Where(a => cleanAssemblyFilter == null || string.Equals(a.Name, cleanAssemblyFilter, StringComparison.OrdinalIgnoreCase))
+            .ToList();
+
+        var foundType = FindTypeInAssemblies(primaryAssemblies, normalizedInput, cleanTypeName)
+            ?? FindTypeInAssemblies(depAssemblies, normalizedInput, cleanTypeName);
+
+        return Task.FromResult(foundType != null ? BuildExplorationResult(foundType, options) : null);
+    }
+
+    public Task<TypeExplorationResult?> ExploreTypeInRuntimeAsync(
+        string typeName,
+        ExploreOptions options,
+        CancellationToken ct = default)
+    {
+        ct.ThrowIfCancellationRequested();
+
+        var normalizedInput = NormalizeInputTypeName(typeName);
+        if (string.IsNullOrWhiteSpace(normalizedInput))
+        {
+            return Task.FromResult<TypeExplorationResult?>(null);
+        }
+
+        var cleanAssemblyFilter = NormalizeAssemblyFilter(options.Assembly);
+        var compilation = AdHocPackageCompilationFactory.CreateRuntimeOnly();
+        var foundType = FindExternalType(compilation, normalizedInput, cleanAssemblyFilter);
+        return Task.FromResult(foundType != null ? BuildExplorationResult(foundType, options) : null);
+    }
+
+    private static string? NormalizeAssemblyFilter(string? assembly)
+    {
+        if (string.IsNullOrWhiteSpace(assembly))
+        {
+            return null;
+        }
+        var trimmed = assembly.Trim();
+        return trimmed.EndsWith(".dll", StringComparison.OrdinalIgnoreCase)
+            ? trimmed[..^4]
+            : trimmed;
+    }
+
+    private static string NormalizeInputTypeName(string typeName)
+    {
+        var result = typeName.Trim().TrimEnd('?');
+        if (result.Length > 2 && result[1] == ':' && char.IsLetter(result[0]))
+        {
+            result = result[2..].Trim().TrimEnd('?');
+        }
+        return result;
+    }
+
+    private static INamedTypeSymbol? FindTypeInAssemblies(
+        IReadOnlyList<IAssemblySymbol> assemblies,
+        string typeName,
+        string cleanTypeName)
+    {
+        foreach (var asm in assemblies)
+        {
+            var direct = ResolveDirectOrForwarded(asm, cleanTypeName)
+                ?? ResolveDirectOrForwarded(asm, typeName);
+            if (direct != null)
+            {
+                return direct;
+            }
+        }
+
+        var cleanDotForm = cleanTypeName.Replace('+', '.');
+        var lastSep = cleanTypeName.LastIndexOfAny(['.', '+']);
+        var simpleClean = lastSep >= 0 ? cleanTypeName[(lastSep + 1)..] : cleanTypeName;
+        var simpleBase = simpleClean.Contains('`', StringComparison.Ordinal)
+            ? simpleClean[..simpleClean.IndexOf('`')]
+            : simpleClean;
+        var hasExplicitArity = simpleClean.Contains('`', StringComparison.Ordinal);
+        var hasNamespaceOrQualifier = cleanTypeName.Contains('.', StringComparison.Ordinal) ||
+                                      cleanTypeName.Contains('+', StringComparison.Ordinal);
+
+        INamedTypeSymbol? bestFallback = null;
+        int bestScore = -1;
+
+        foreach (var asm in assemblies)
+        {
+            foreach (var type in EnumerateAllTypes(asm.GlobalNamespace))
+            {
+                var fullDisplay = type.ToDisplayString();
+                var origDisplay = type.OriginalDefinition.ToDisplayString();
+                var metadataFull = GetFullMetadataName(type);
+                var metadataFullDot = metadataFull.Replace('+', '.');
+
+                if (string.Equals(metadataFull, cleanTypeName, StringComparison.OrdinalIgnoreCase) ||
+                    string.Equals(metadataFullDot, cleanDotForm, StringComparison.OrdinalIgnoreCase) ||
+                    string.Equals(fullDisplay, typeName, StringComparison.OrdinalIgnoreCase) ||
+                    string.Equals(origDisplay, typeName, StringComparison.OrdinalIgnoreCase))
+                {
+                    if (type.DeclaredAccessibility == Microsoft.CodeAnalysis.Accessibility.Public)
+                    {
+                        return type;
+                    }
+                    if (1000 > bestScore)
+                    {
+                        bestScore = 1000;
+                        bestFallback = type;
+                    }
+                    continue;
+                }
+
+                var accessBonus = type.DeclaredAccessibility == Microsoft.CodeAnalysis.Accessibility.Public ? 100 : 0;
+
+                if (!hasNamespaceOrQualifier)
+                {
+                    if (string.Equals(type.MetadataName, simpleClean, StringComparison.OrdinalIgnoreCase))
+                    {
+                        var score = 50 + accessBonus;
+                        if (score > bestScore)
+                        {
+                            bestScore = score;
+                            bestFallback = type;
+                        }
+                    }
+                    else if (!hasExplicitArity &&
+                             string.Equals(type.Name, simpleBase, StringComparison.OrdinalIgnoreCase))
+                    {
+                        var score = 20 + accessBonus;
+                        if (score > bestScore)
+                        {
+                            bestScore = score;
+                            bestFallback = type;
+                        }
+                    }
+                }
+                else
+                {
+                    // Support Outer.Nested or Outer+Nested lookup without full namespace
+                    if (metadataFull.EndsWith("." + cleanTypeName, StringComparison.OrdinalIgnoreCase) ||
+                        metadataFull.EndsWith("+" + cleanTypeName, StringComparison.OrdinalIgnoreCase) ||
+                        metadataFullDot.EndsWith("." + cleanDotForm, StringComparison.OrdinalIgnoreCase) ||
+                        origDisplay.EndsWith("." + typeName, StringComparison.OrdinalIgnoreCase))
+                    {
+                        var score = 30 + accessBonus;
+                        if (score > bestScore)
+                        {
+                            bestScore = score;
+                            bestFallback = type;
+                        }
+                    }
+                }
+            }
+        }
+
+        return bestFallback;
+    }
+
+    private static INamedTypeSymbol? ResolveDirectOrForwarded(IAssemblySymbol asm, string metadataName)
+    {
+        if (string.IsNullOrWhiteSpace(metadataName))
+        {
+            return null;
+        }
+
+        var direct = asm.GetTypeByMetadataName(metadataName) ?? asm.ResolveForwardedType(metadataName);
+        if (direct != null)
+        {
+            return direct;
+        }
+
+        if (!metadataName.Contains('+', StringComparison.Ordinal) && metadataName.Contains('.', StringComparison.Ordinal))
+        {
+            var chars = metadataName.ToCharArray();
+            for (int i = chars.Length - 1; i >= 0; i--)
+            {
+                if (chars[i] == '.')
+                {
+                    chars[i] = '+';
+                    var variant = new string(chars);
+                    var found = asm.GetTypeByMetadataName(variant) ?? asm.ResolveForwardedType(variant);
+                    if (found != null)
+                    {
+                        return found;
+                    }
+                }
+            }
+        }
+
+        return null;
+    }
+
+    private static IEnumerable<INamedTypeSymbol> EnumerateAllTypes(INamespaceSymbol rootNamespace)
+    {
+        var nsStack = new Stack<INamespaceSymbol>();
+        nsStack.Push(rootNamespace);
+
+        while (nsStack.Count > 0)
+        {
+            var ns = nsStack.Pop();
+            foreach (var childNs in ns.GetNamespaceMembers())
+            {
+                nsStack.Push(childNs);
+            }
+
+            var typeStack = new Stack<INamedTypeSymbol>();
+            foreach (var type in ns.GetTypeMembers())
+            {
+                typeStack.Push(type);
+            }
+
+            while (typeStack.Count > 0)
+            {
+                var current = typeStack.Pop();
+                yield return current;
+
+                foreach (var nested in current.GetTypeMembers())
+                {
+                    typeStack.Push(nested);
+                }
+            }
+        }
+    }
+
+    private static string GetFullMetadataName(INamedTypeSymbol type)
+    {
+        var parts = new Stack<string>();
+        INamedTypeSymbol? cur = type;
+        while (cur != null)
+        {
+            parts.Push(cur.MetadataName);
+            if (cur.ContainingType == null)
+            {
+                if (cur.ContainingNamespace is { IsGlobalNamespace: false } ns)
+                {
+                    return $"{ns.ToDisplayString()}.{string.Join("+", parts)}";
+                }
+                return string.Join("+", parts);
+            }
+            cur = cur.ContainingType;
+        }
+        return type.MetadataName;
     }
 
     public async Task<TypeExplorationResult?> ExploreTypeAtLocationAsync(
@@ -400,59 +678,81 @@ public sealed class RoslynTypeExplorer : ITypeExplorer
             Members: members);
     }
 
-    private static INamedTypeSymbol? FindExternalType(Compilation compilation, string typeName)
+    private static INamedTypeSymbol? FindExternalType(Compilation compilation, string typeName, string? assemblyFilter = null)
     {
         var cleanTypeName = NormalizeTypeNameForMetadata(typeName);
-        var simpleName = cleanTypeName.Contains('.') ? cleanTypeName[(cleanTypeName.LastIndexOf('.') + 1)..] : cleanTypeName;
+        var assemblies = new List<IAssemblySymbol>();
 
         foreach (var reference in compilation.References)
         {
             if (compilation.GetAssemblyOrModuleSymbol(reference) is not IAssemblySymbol asm) continue;
 
-            var direct = asm.GetTypeByMetadataName(cleanTypeName) ?? asm.GetTypeByMetadataName(typeName);
-            if (direct != null) return direct;
-
-            var stack = new Stack<INamespaceSymbol>();
-            stack.Push(asm.GlobalNamespace);
-
-            while (stack.Count > 0)
+            if (assemblyFilter != null &&
+                !string.Equals(asm.Name, assemblyFilter, StringComparison.OrdinalIgnoreCase))
             {
-                var ns = stack.Pop();
-                foreach (var child in ns.GetNamespaceMembers()) stack.Push(child);
-
-                foreach (var type in ns.GetTypeMembers())
-                {
-                    if (string.Equals(type.Name, simpleName, StringComparison.OrdinalIgnoreCase) ||
-                        string.Equals(type.ToDisplayString(), typeName, StringComparison.OrdinalIgnoreCase))
-                    {
-                        return type;
-                    }
-                }
+                continue;
             }
+
+            assemblies.Add(asm);
         }
 
-        return null;
+        return FindTypeInAssemblies(assemblies, typeName, cleanTypeName);
     }
 
     public static string NormalizeTypeNameForMetadata(string typeName)
     {
-        var openIdx = typeName.IndexOf('<');
-        var closeIdx = typeName.LastIndexOf('>');
-        if (openIdx < 0 || closeIdx <= openIdx) return typeName;
-
-        var baseName = typeName[..openIdx];
-        var genericPart = typeName[(openIdx + 1)..closeIdx];
-        int argCount = 1;
-        int depth = 0;
-        for (int i = 0; i < genericPart.Length; i++)
+        if (string.IsNullOrWhiteSpace(typeName) || !typeName.Contains('<', StringComparison.Ordinal))
         {
-            char c = genericPart[i];
-            if (c == '<') depth++;
-            else if (c == '>' && depth > 0) depth--;
-            else if (c == ',' && depth == 0) argCount++;
+            return typeName;
         }
 
-        return $"{baseName}`{argCount}";
+        var sb = new System.Text.StringBuilder(typeName.Length);
+        var depth = 0;
+        var genericArgCount = 0;
+        var sawGenericSegment = false;
+
+        for (int i = 0; i < typeName.Length; i++)
+        {
+            char c = typeName[i];
+            if (c == '<')
+            {
+                if (depth == 0)
+                {
+                    genericArgCount = 1;
+                }
+                depth++;
+            }
+            else if (c == '>')
+            {
+                if (depth > 0)
+                {
+                    depth--;
+                    if (depth == 0)
+                    {
+                        sb.Append('`');
+                        sb.Append(genericArgCount);
+                        sawGenericSegment = true;
+                    }
+                }
+            }
+            else if (depth == 0)
+            {
+                if (c == '.' && sawGenericSegment)
+                {
+                    sb.Append('+');
+                }
+                else
+                {
+                    sb.Append(c);
+                }
+            }
+            else if (c == ',' && depth == 1)
+            {
+                genericArgCount++;
+            }
+        }
+
+        return sb.ToString();
     }
 
     private static readonly char[] SummarySplitChars = ['\r', '\n', '\t', ' '];

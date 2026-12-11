@@ -15,7 +15,11 @@ public sealed record SearchApiRequest(
     bool IncludeObsolete = false,
     string? InheritsFrom = null,
     string? ReturnsType = null,
-    IReadOnlyList<string>? Patterns = null);
+    IReadOnlyList<string>? Patterns = null,
+    string? Package = null,
+    string? NuGetSource = null,
+    string? WorkingDirectory = null,
+    string? PackageVersion = null);
 
 public sealed record ApiSearchResultDto(
     string Name,
@@ -46,4 +50,11 @@ public sealed record SearchApiResponse(
     int? NextOffset = null,
     string IndexState = "ready", // "partial" | "ready"
     long? SnapshotVersion = null,
-    bool? Stale = null);
+    bool? Stale = null,
+    string? PackageId = null,
+    string? PackageVersion = null,
+    string? TargetFramework = null,
+    string? PackageVersionSource = null,
+    string? Hint = null,
+    bool? WorkspaceRestored = null,
+    string? NuGetPackagesPath = null);

@@ -216,6 +216,9 @@ public sealed class SkillCliSmokeMatrixTests : IAsyncLifetime, IDisposable
         root.Add(SearchCommand.Create(globals, client));
         root.Add(InspectCommand.Create(globals, client));
         root.Add(DecompileCommand.Create(globals, client));
+        root.Add(PackageCommand.Create(globals, client));
+        root.Add(PackageCommand.CreatePackagesAlias(globals, client));
+        root.Add(PackageCommand.CreateReadmeAlias(globals, client));
         root.Add(ServerCommand.Create(globals, client));
         root.Add(SkillsCommand.Create());
         return root;

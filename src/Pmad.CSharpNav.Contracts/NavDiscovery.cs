@@ -23,47 +23,108 @@ public sealed record ServerStartResponse(
 
 public static class NavDiscovery
 {
+    public static bool IsStandalone(string? solutionPath) =>
+        string.Equals(solutionPath, NavConstants.StandaloneSolutionSentinel, StringComparison.Ordinal);
+
     public static string ComputeSolutionHash(string solutionPath)
     {
-        var normalized = Path.GetFullPath(solutionPath).Replace('\\', '/').TrimEnd('/').ToLowerInvariant();
+        var normalized = IsStandalone(solutionPath)
+            ? NavConstants.StandaloneSolutionSentinel
+            : Path.GetFullPath(solutionPath).Replace('\\', '/').TrimEnd('/').ToLowerInvariant();
         var bytes = SHA256.HashData(Encoding.UTF8.GetBytes(normalized));
         return Convert.ToHexString(bytes)[..16].ToLowerInvariant();
     }
 
-    public static string GetServersDirectory()
+    private static string GetBaseDataDirectory()
     {
-        string baseDir;
         if (OperatingSystem.IsWindows())
         {
-            baseDir = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "PmadCSharpNav");
-        }
-        else
-        {
-            var home = Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
-            baseDir = Path.Combine(home, ".local", "state", "PmadCSharpNav");
+            return Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "PmadCSharpNav");
         }
 
-        var serversDir = Path.Combine(baseDir, "servers");
-        Directory.CreateDirectory(serversDir);
-        return serversDir;
+        var xdgStateHome = Environment.GetEnvironmentVariable("XDG_STATE_HOME");
+        if (!string.IsNullOrWhiteSpace(xdgStateHome))
+        {
+            return Path.Combine(Path.GetFullPath(xdgStateHome.Trim()), "PmadCSharpNav");
+        }
+
+        var home = Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
+        return Path.Combine(home, ".local", "state", "PmadCSharpNav");
+    }
+
+    private static string EnsureWritableDirectory(string preferredDir, string fallbackSubfolder)
+    {
+        try
+        {
+            Directory.CreateDirectory(preferredDir);
+            var probePath = Path.Combine(preferredDir, $".write-probe-{Environment.ProcessId}-{Guid.NewGuid():N}");
+            using (File.Create(probePath, 1, FileOptions.DeleteOnClose))
+            {
+            }
+            return preferredDir;
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            var rootName = OperatingSystem.IsWindows()
+                ? "PmadCSharpNav"
+                : $"PmadCSharpNav-{SanitizeUserName(Environment.UserName)}";
+            var fallbackRoot = Path.Combine(Path.GetTempPath(), rootName);
+            var fallback = Path.Combine(fallbackRoot, fallbackSubfolder);
+            Directory.CreateDirectory(fallback);
+            if (!OperatingSystem.IsWindows())
+            {
+                try
+                {
+                    File.SetUnixFileMode(fallbackRoot, UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute);
+                    File.SetUnixFileMode(fallback, UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute);
+                }
+                catch
+                {
+                    // Best effort permission restriction
+                }
+            }
+            return fallback;
+        }
+    }
+
+    private static string SanitizeUserName(string? userName)
+    {
+        if (string.IsNullOrWhiteSpace(userName))
+        {
+            return "user";
+        }
+
+        var sb = new StringBuilder(userName.Length);
+        foreach (var ch in userName)
+        {
+            sb.Append(char.IsLetterOrDigit(ch) || ch is '-' or '_' ? ch : '_');
+        }
+        return sb.Length > 0 ? sb.ToString() : "user";
+    }
+
+    public static string GetServersDirectory()
+    {
+        var serversDir = Path.Combine(GetBaseDataDirectory(), "servers");
+        return EnsureWritableDirectory(serversDir, "servers");
     }
 
     public static string GetLogsDirectory()
     {
-        string baseDir;
-        if (OperatingSystem.IsWindows())
-        {
-            baseDir = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "PmadCSharpNav");
-        }
-        else
-        {
-            var home = Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
-            baseDir = Path.Combine(home, ".local", "state", "PmadCSharpNav");
-        }
+        var logsDir = Path.Combine(GetBaseDataDirectory(), "logs");
+        return EnsureWritableDirectory(logsDir, "logs");
+    }
 
-        var logsDir = Path.Combine(baseDir, "logs");
-        Directory.CreateDirectory(logsDir);
-        return logsDir;
+    public static string GetPackagesDirectoryPath()
+    {
+        var envOverride = Environment.GetEnvironmentVariable("CSNAV_PACKAGES_DIR");
+        return !string.IsNullOrWhiteSpace(envOverride)
+            ? Path.GetFullPath(envOverride.Trim())
+            : Path.Combine(GetBaseDataDirectory(), "packages");
+    }
+
+    public static string GetPackagesDirectory()
+    {
+        return EnsureWritableDirectory(GetPackagesDirectoryPath(), "packages");
     }
 
     public static string GetDiscoveryFilePath(string solutionPath)
@@ -92,7 +153,7 @@ public static class NavDiscovery
             Pid: Environment.ProcessId,
             Port: port,
             Token: token,
-            SolutionPath: Path.GetFullPath(solutionPath),
+            SolutionPath: IsStandalone(solutionPath) ? NavConstants.StandaloneSolutionSentinel : Path.GetFullPath(solutionPath),
             StartedAt: DateTimeOffset.UtcNow);
 
         var json = JsonSerializer.Serialize(info, NavJsonSerializer.IndentedOptions);
@@ -111,15 +172,34 @@ public static class NavDiscovery
         }
     }
 
-    public static void DeleteDiscoveryFile(string solutionPath)
+    public static void DeleteDiscoveryFile(string solutionPath, int? expectedPid = null)
     {
         try
         {
             var filePath = GetDiscoveryFilePath(solutionPath);
-            if (File.Exists(filePath))
+            if (!File.Exists(filePath))
             {
-                File.Delete(filePath);
+                return;
             }
+
+            if (expectedPid.HasValue)
+            {
+                try
+                {
+                    var json = File.ReadAllText(filePath);
+                    var info = JsonSerializer.Deserialize<DiscoveryInfo>(json, NavJsonSerializer.Options);
+                    if (info != null && info.Pid != expectedPid.Value)
+                    {
+                        return;
+                    }
+                }
+                catch
+                {
+                    // If unreadable/corrupt, proceed with deletion
+                }
+            }
+
+            File.Delete(filePath);
         }
         catch
         {

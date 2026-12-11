@@ -10,7 +10,8 @@ public sealed record DecompileCriteria(
     string? File = null,
     int? Line = null,
     int? Column = null,
-    string? Framework = null);
+    string? Framework = null,
+    ResolvedNuGetPackage? Package = null);
 
 /// <summary>
 /// Port for resolving referenced assemblies and decompiling types or individual members.

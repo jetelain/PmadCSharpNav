@@ -11,10 +11,24 @@ public sealed class NavDaemonClient : IDisposable
     private readonly HttpClient _httpClient = new();
     private bool _isDisposed;
 
-    public static string ResolveSolutionPath(string? specifiedPath)
+    public static string NormalizeSolutionPath(string solutionPath) =>
+        NavDiscovery.IsStandalone(solutionPath)
+            ? NavConstants.StandaloneSolutionSentinel
+            : Path.GetFullPath(solutionPath);
+
+    public static string ResolveSolutionPath(string? specifiedPath, bool allowStandalone = false)
     {
         if (!string.IsNullOrWhiteSpace(specifiedPath))
         {
+            if (NavDiscovery.IsStandalone(specifiedPath.Trim()))
+            {
+                if (!allowStandalone)
+                {
+                    throw new InvalidOperationException("This command requires a C# solution or project (.slnx, .sln, or .csproj).");
+                }
+                return NavConstants.StandaloneSolutionSentinel;
+            }
+
             var fullPath = Path.GetFullPath(specifiedPath);
             if (File.Exists(fullPath) || Directory.Exists(fullPath))
             {
@@ -35,6 +49,11 @@ public sealed class NavDaemonClient : IDisposable
             var found = FindSolutionInDir(current.FullName);
             if (found != null) return found;
             current = current.Parent;
+        }
+
+        if (allowStandalone)
+        {
+            return NavConstants.StandaloneSolutionSentinel;
         }
 
         throw new FileNotFoundException("No .slnx, .sln, or .csproj found in current or parent directories.");
@@ -59,7 +78,7 @@ public sealed class NavDaemonClient : IDisposable
         bool allowWmi,
         CancellationToken ct = default)
     {
-        var fullPath = Path.GetFullPath(solutionPath);
+        var fullPath = NormalizeSolutionPath(solutionPath);
 
         // Fast path: if daemon is already running and healthy, avoid taking the lock
         var existing = await NavDiscovery.ReadDiscoveryFileAsync(fullPath, ct);
@@ -98,7 +117,8 @@ public sealed class NavDaemonClient : IDisposable
 
         if (progress != null)
         {
-            await progress.WriteLineAsync($"[csnav] Starting background daemon for {Path.GetFileName(fullPath)}...");
+            var targetLabel = NavDiscovery.IsStandalone(fullPath) ? "standalone mode" : Path.GetFileName(fullPath);
+            await progress.WriteLineAsync($"[csnav] Starting background daemon for {targetLabel}...");
         }
         using var serverProcess = StartBackgroundServer(fullPath, allowWmi, out var hasRedirectedError);
         try
@@ -228,12 +248,7 @@ public sealed class NavDaemonClient : IDisposable
 
         if (!response.IsSuccessStatusCode)
         {
-            var err = NavJsonSerializer.Deserialize<ErrorResponse>(responseContent);
-            if (err != null)
-            {
-                throw new NavClientException(err.Code, err.Message, err.Candidates);
-            }
-            throw new HttpRequestException($"Server responded with {(int)response.StatusCode}: {responseContent}");
+            ThrowResponseError(response.StatusCode, responseContent);
         }
 
         var result = NavJsonSerializer.Deserialize<TResponse>(responseContent);
@@ -261,12 +276,7 @@ public sealed class NavDaemonClient : IDisposable
 
         if (!response.IsSuccessStatusCode)
         {
-            var err = NavJsonSerializer.Deserialize<ErrorResponse>(responseContent);
-            if (err != null)
-            {
-                throw new NavClientException(err.Code, err.Message, err.Candidates);
-            }
-            throw new HttpRequestException($"Server responded with {(int)response.StatusCode}: {responseContent}");
+            ThrowResponseError(response.StatusCode, responseContent);
         }
 
         var result = NavJsonSerializer.Deserialize<TResponse>(responseContent);
@@ -278,11 +288,37 @@ public sealed class NavDaemonClient : IDisposable
         return result;
     }
 
+    private static void ThrowResponseError(System.Net.HttpStatusCode statusCode, string responseContent)
+    {
+        ErrorResponse? err = null;
+        if (!string.IsNullOrWhiteSpace(responseContent))
+        {
+            try
+            {
+                err = NavJsonSerializer.Deserialize<ErrorResponse>(responseContent);
+            }
+            catch (System.Text.Json.JsonException)
+            {
+                // Non-JSON error response (e.g. plain-text 401/403/404)
+            }
+        }
+
+        if (err != null)
+        {
+            throw new NavClientException(err.Code, err.Message, err.Candidates, err.Hint, err.WorkspaceRestored, err.NuGetPackagesPath);
+        }
+
+        throw new HttpRequestException($"Server responded with {(int)statusCode}: {responseContent}");
+    }
+
     public async Task<DiscoveryInfo?> GetRunningDiscoveryAsync(string solutionPath, CancellationToken ct = default)
     {
-        var fullPath = Path.GetFullPath(solutionPath);
+        var fullPath = NormalizeSolutionPath(solutionPath);
         var info = await NavDiscovery.ReadDiscoveryFileAsync(fullPath, ct);
-        if (info != null && IsProcessAlive(info.Pid) && await PingHealthAsync(info, ct))
+        if (info != null &&
+            info.Version == NavConstants.CurrentContractVersion &&
+            IsProcessAlive(info.Pid) &&
+            await PingHealthAsync(info, ct))
         {
             return info;
         }
@@ -291,9 +327,9 @@ public sealed class NavDaemonClient : IDisposable
 
     public async Task<bool> StopDaemonAsync(string solutionPath, CancellationToken ct = default)
     {
-        var fullPath = Path.GetFullPath(solutionPath);
-        var info = await GetRunningDiscoveryAsync(fullPath, ct);
-        if (info == null)
+        var fullPath = NormalizeSolutionPath(solutionPath);
+        var info = await NavDiscovery.ReadDiscoveryFileAsync(fullPath, ct);
+        if (info == null || !IsProcessAlive(info.Pid) || !await PingHealthAsync(info, ct))
         {
             NavDiscovery.DeleteDiscoveryFile(fullPath);
             return false;
@@ -310,7 +346,20 @@ public sealed class NavDaemonClient : IDisposable
             // Ignore error if process shuts down abruptly
         }
 
-        NavDiscovery.DeleteDiscoveryFile(fullPath);
+        var waitSw = Stopwatch.StartNew();
+        while (waitSw.Elapsed < TimeSpan.FromSeconds(2) && IsProcessAlive(info.Pid))
+        {
+            try
+            {
+                await Task.Delay(50, ct);
+            }
+            catch (OperationCanceledException)
+            {
+                break;
+            }
+        }
+
+        NavDiscovery.DeleteDiscoveryFile(fullPath, info.Pid);
         return true;
     }
 
@@ -320,7 +369,11 @@ public sealed class NavDaemonClient : IDisposable
         using var httpRequest = new HttpRequestMessage(HttpMethod.Post, $"http://127.0.0.1:{discovery.Port}/api/reload");
         httpRequest.Headers.Authorization = new AuthenticationHeaderValue("Bearer", discovery.Token);
         using var response = await _httpClient.SendAsync(httpRequest, ct);
-        response.EnsureSuccessStatusCode();
+        if (!response.IsSuccessStatusCode)
+        {
+            var responseContent = await response.Content.ReadAsStringAsync(ct);
+            ThrowResponseError(response.StatusCode, responseContent);
+        }
     }
 
     private async Task<bool> PingHealthAsync(DiscoveryInfo info, CancellationToken ct)
@@ -419,11 +472,11 @@ public sealed class NavDaemonClient : IDisposable
         var serverAssembly = FindServerAssembly();
         var dotnetHost = FindDotNetHost();
         var arguments = $"\"{serverAssembly}\" --solution \"{solutionPath}\"";
-        var workingDir = Path.GetDirectoryName(solutionPath);
+        var workingDir = NavDiscovery.IsStandalone(solutionPath) ? null : Path.GetDirectoryName(solutionPath);
 
         if (OperatingSystem.IsWindows() &&
             allowWmi &&
-            !string.Equals(Environment.GetEnvironmentVariable("CSNAV_DISABLE_WMI"), "1", StringComparison.Ordinal))
+            !ShouldBypassWmiForEnvironment())
         {
             var commandLine = $"\"{dotnetHost}\" {arguments}";
             if (WindowsProcessLauncher.TryStartViaWmi(commandLine, workingDir, out var pid))
@@ -492,6 +545,38 @@ public sealed class NavDaemonClient : IDisposable
         return process;
     }
 
+    internal static bool ShouldBypassWmiForEnvironment()
+    {
+        if (string.Equals(Environment.GetEnvironmentVariable("CSNAV_DISABLE_WMI"), "1", StringComparison.Ordinal))
+        {
+            return true;
+        }
+
+        string[] envOverrides =
+        [
+            "CSNAV_PACKAGES_DIR",
+            "NUGET_PACKAGES",
+            "HTTP_PROXY",
+            "HTTPS_PROXY",
+            "ALL_PROXY",
+            "NO_PROXY",
+            "NUGET_HTTP_CACHE_PATH",
+            "NUGET_PLUGINS_CACHE_PATH",
+            "VSS_NUGET_EXTERNAL_FEED_ENDPOINTS",
+            "DOTNET_ROOT"
+        ];
+
+        foreach (var name in envOverrides)
+        {
+            if (!string.IsNullOrEmpty(Environment.GetEnvironmentVariable(name)))
+            {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
     private static string FindDotNetHost()
     {
         var dotnetRoot = Environment.GetEnvironmentVariable("DOTNET_ROOT");
@@ -537,11 +622,23 @@ public sealed class NavClientException : Exception
 {
     public string Code { get; }
     public IReadOnlyList<DisambiguationCandidateDto>? Candidates { get; }
+    public string? Hint { get; }
+    public bool? WorkspaceRestored { get; }
+    public string? NuGetPackagesPath { get; }
 
-    public NavClientException(string code, string message, IReadOnlyList<DisambiguationCandidateDto>? candidates = null)
+    public NavClientException(
+        string code,
+        string message,
+        IReadOnlyList<DisambiguationCandidateDto>? candidates = null,
+        string? hint = null,
+        bool? workspaceRestored = null,
+        string? nuGetPackagesPath = null)
         : base(message)
     {
         Code = code;
         Candidates = candidates;
+        Hint = hint;
+        WorkspaceRestored = workspaceRestored;
+        NuGetPackagesPath = nuGetPackagesPath;
     }
 }

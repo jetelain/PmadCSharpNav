@@ -16,18 +16,21 @@ public sealed class RoslynWorkspaceSnapshot : IWorkspaceSnapshot
     public long SnapshotVersion { get; }
     public string SolutionPath { get; }
     public bool IsStale { get; }
+    public WorkspaceRestoreInfo? RestoreInfo { get; }
     public Solution Solution { get; }
 
     public RoslynWorkspaceSnapshot(
         Solution solution,
         string solutionPath,
         long snapshotVersion,
-        bool isStale = false)
+        bool isStale = false,
+        WorkspaceRestoreInfo? restoreInfo = null)
     {
         Solution = solution;
         SolutionPath = solutionPath;
         SnapshotVersion = snapshotVersion;
         IsStale = isStale;
+        RestoreInfo = restoreInfo;
     }
 
     public Task<Compilation?> GetCompilationAsync(ProjectId projectId, CancellationToken ct = default)

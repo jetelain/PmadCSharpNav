@@ -45,32 +45,41 @@ for (int i = 0; i < args.Length; i++)
     }
 }
 
-if (string.IsNullOrWhiteSpace(solutionPath))
-{
-    // Search current directory upward for solution
-    solutionPath = Directory.GetFiles(Directory.GetCurrentDirectory(), "*.slnx").FirstOrDefault()
-                   ?? Directory.GetFiles(Directory.GetCurrentDirectory(), "*.sln").FirstOrDefault()
-                   ?? Directory.GetFiles(Directory.GetCurrentDirectory(), "*.csproj").FirstOrDefault();
+var isStandalone = NavDiscovery.IsStandalone(solutionPath);
 
-    if (solutionPath == null)
+if (isStandalone)
+{
+    solutionPath = NavConstants.StandaloneSolutionSentinel;
+}
+else
+{
+    if (string.IsNullOrWhiteSpace(solutionPath))
     {
-        SafeConsoleError("Error: No solution or project file specified and none found in the current directory.");
+        // Search current directory upward for solution
+        solutionPath = Directory.GetFiles(Directory.GetCurrentDirectory(), "*.slnx").FirstOrDefault()
+                       ?? Directory.GetFiles(Directory.GetCurrentDirectory(), "*.sln").FirstOrDefault()
+                       ?? Directory.GetFiles(Directory.GetCurrentDirectory(), "*.csproj").FirstOrDefault();
+
+        if (solutionPath == null)
+        {
+            SafeConsoleError("Error: No solution or project file specified and none found in the current directory.");
+            return 1;
+        }
+    }
+
+    solutionPath = Path.GetFullPath(solutionPath);
+    if (!File.Exists(solutionPath))
+    {
+        SafeConsoleError($"Error: Solution or project file not found: {solutionPath}");
         return 1;
     }
-}
 
-solutionPath = Path.GetFullPath(solutionPath);
-if (!File.Exists(solutionPath))
-{
-    SafeConsoleError($"Error: Solution or project file not found: {solutionPath}");
-    return 1;
-}
-
-var solutionExt = Path.GetExtension(solutionPath).ToLowerInvariant();
-if (solutionExt is not (".sln" or ".slnx" or ".csproj"))
-{
-    SafeConsoleError($"Error: Target path extension '{solutionExt}' is not supported. Use .sln, .slnx, or .csproj.");
-    return 1;
+    var solutionExt = Path.GetExtension(solutionPath).ToLowerInvariant();
+    if (solutionExt is not (".sln" or ".slnx" or ".csproj"))
+    {
+        SafeConsoleError($"Error: Target path extension '{solutionExt}' is not supported. Use .sln, .slnx, or .csproj.");
+        return 1;
+    }
 }
 
 // Configure structured rolling file logging under user logs directory
@@ -88,8 +97,10 @@ builder.WebHost.ConfigureKestrel(serverOptions =>
 var securityOptions = new DaemonSecurityOptions(explicitToken);
 builder.Services.AddSingleton(securityOptions);
 
-var workspace = new RoslynSolutionWorkspace(solutionPath);
-builder.Services.AddSingleton<ISolutionWorkspace>(workspace);
+ISolutionWorkspace workspace = isStandalone
+    ? new NullSolutionWorkspace()
+    : new RoslynSolutionWorkspace(solutionPath);
+builder.Services.AddSingleton(workspace);
 builder.Services.AddSingleton<RoslynReferenceFinder>();
 builder.Services.AddSingleton<IReferenceFinder>(sp => sp.GetRequiredService<RoslynReferenceFinder>());
 builder.Services.AddSingleton<IDefinitionFinder>(sp => sp.GetRequiredService<RoslynReferenceFinder>());
@@ -97,6 +108,7 @@ builder.Services.AddSingleton<IImplementationFinder>(sp => sp.GetRequiredService
 builder.Services.AddSingleton<ITypeExplorer, RoslynTypeExplorer>();
 builder.Services.AddSingleton<IApiSearchEngine, RoslynApiSearchEngine>();
 builder.Services.AddSingleton<IAssemblyDecompiler, ILSpyDecompiler>();
+builder.Services.AddSingleton<INuGetPackageResolver, NuGetPackageResolver>();
 
 builder.Services.AddTransient<FindReferencesHandler>();
 builder.Services.AddTransient<FindDefinitionHandler>();
@@ -106,6 +118,8 @@ builder.Services.AddTransient<ExploreTypeHandler>();
 builder.Services.AddTransient<DecompileMemberHandler>();
 builder.Services.AddTransient<GetWorkspaceStatusHandler>();
 builder.Services.AddTransient<SyncDocumentHandler>();
+builder.Services.AddTransient<SearchPackagesHandler>();
+builder.Services.AddTransient<GetPackageReadmeHandler>();
 
 builder.Services.AddSingleton(sp => new IdleTimeoutService(
     sp.GetRequiredService<IHostApplicationLifetime>(),
@@ -125,24 +139,33 @@ app.Use(async (context, next) =>
     await next(context);
 });
 
-// Global exception handling & 30-second query timeout
+// Global exception handling & query timeout (90s for package/NuGet operations, 30s otherwise)
 app.Use(async (context, next) =>
 {
-    using var timeoutCts = CancellationTokenSource.CreateLinkedTokenSource(context.RequestAborted);
-    timeoutCts.CancelAfter(TimeSpan.FromSeconds(30));
+    var clientAborted = context.RequestAborted;
+    var path = context.Request.Path.Value ?? string.Empty;
+    var timeout = path.StartsWith("/api/packages/", StringComparison.OrdinalIgnoreCase) ||
+                  path.Equals("/api/api-search", StringComparison.OrdinalIgnoreCase) ||
+                  path.Equals("/api/explore", StringComparison.OrdinalIgnoreCase) ||
+                  path.Equals("/api/decompile", StringComparison.OrdinalIgnoreCase)
+        ? TimeSpan.FromSeconds(90)
+        : TimeSpan.FromSeconds(30);
+
+    using var timeoutCts = CancellationTokenSource.CreateLinkedTokenSource(clientAborted);
+    timeoutCts.CancelAfter(timeout);
     context.RequestAborted = timeoutCts.Token;
 
     try
     {
         await next(context);
     }
-    catch (OperationCanceledException) when (timeoutCts.IsCancellationRequested && !context.Response.HasStarted)
+    catch (OperationCanceledException) when (timeoutCts.IsCancellationRequested && !clientAborted.IsCancellationRequested && !context.Response.HasStarted)
     {
         context.Response.StatusCode = StatusCodes.Status408RequestTimeout;
         context.Response.ContentType = "application/json";
         var errResponse = new ErrorResponse(
             Error: "QUERY_TIMEOUT",
-            Message: "The query exceeded the server timeout of 30 seconds.",
+            Message: $"The query exceeded the server timeout of {(int)timeout.TotalSeconds} seconds.",
             Code: "QUERY_TIMEOUT");
         await context.Response.WriteAsync(NavJsonSerializer.Serialize(errResponse));
     }
@@ -154,7 +177,10 @@ app.Use(async (context, next) =>
             Error: ex.Code,
             Message: ex.Message,
             Code: ex.Code,
-            Candidates: ex.Candidates);
+            Candidates: ex.Candidates,
+            Hint: ex.Hint,
+            WorkspaceRestored: ex.WorkspaceRestored,
+            NuGetPackagesPath: ex.NuGetPackagesPath);
         await context.Response.WriteAsync(NavJsonSerializer.Serialize(errResponse));
     }
     catch (Exception ex)
@@ -191,6 +217,12 @@ app.MapPost("/api/decompile", async (DecompileRequest req, DecompileMemberHandle
 app.MapPost("/api/sync", async (SyncRequest req, SyncDocumentHandler handler, CancellationToken ct) =>
     Results.Json(await handler.HandleAsync(req, ct), NavJsonSerializer.Options));
 
+app.MapPost("/api/packages/search", async (PackageSearchRequest req, SearchPackagesHandler handler, CancellationToken ct) =>
+    Results.Json(await handler.HandleAsync(req, ct), NavJsonSerializer.Options));
+
+app.MapPost("/api/packages/readme", async (PackageReadmeRequest req, GetPackageReadmeHandler handler, CancellationToken ct) =>
+    Results.Json(await handler.HandleAsync(req, ct), NavJsonSerializer.Options));
+
 app.MapGet("/api/health", (ISolutionWorkspace ws) =>
     Results.Json(new HealthResponse(
         Status: ws.State == "unhealthy" ? "unhealthy" : "healthy",
@@ -219,7 +251,9 @@ app.MapPost("/api/shutdown", (IHostApplicationLifetime lifetime) =>
 
 // Lifecycle hooks: write discovery file on start, initialize workspace, cleanup on stop
 var lifetime = app.Services.GetRequiredService<IHostApplicationLifetime>();
-var watcher = new DebouncedFileWatcher(Path.GetDirectoryName(solutionPath)!, workspace);
+DebouncedFileWatcher? watcher = !isStandalone
+    ? new DebouncedFileWatcher(Path.GetDirectoryName(solutionPath)!, workspace)
+    : null;
 
 // On POSIX systems, ignore SIGHUP so closing the invoking terminal or container session does not kill the daemon
 using PosixSignalRegistration? sighupRegistration = RegisterSighupHandler();
@@ -272,10 +306,25 @@ lifetime.ApplicationStarted.Register(() =>
             SafeConsoleError($"[csnav] Daemon started on port {uri.Port} for {solutionPath}");
             Program.LogDaemonStarted(app.Logger, uri.Port, solutionPath);
 
-            await workspace.InitializeAsync();
-            watcher.Start();
-            SafeConsoleError($"[csnav] Workspace initialized and file watcher active.");
-            Program.LogWorkspaceInitialized(app.Logger);
+            if (workspace is RoslynSolutionWorkspace roslynWorkspace)
+            {
+                await roslynWorkspace.InitializeAsync();
+                try
+                {
+                    watcher?.Start();
+                    SafeConsoleError($"[csnav] Workspace initialized and file watcher active.");
+                    Program.LogWorkspaceInitialized(app.Logger);
+                }
+                catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+                {
+                    SafeConsoleError($"[csnav] Workspace initialized (file watcher unavailable: {ex.Message}).");
+                    Program.LogWorkspaceInitialized(app.Logger);
+                }
+            }
+            else
+            {
+                SafeConsoleError("[csnav] Standalone daemon ready.");
+            }
         }
         catch (Exception ex)
         {
@@ -287,9 +336,9 @@ lifetime.ApplicationStarted.Register(() =>
 
 lifetime.ApplicationStopping.Register(() =>
 {
-    watcher.Dispose();
-    NavDiscovery.DeleteDiscoveryFile(solutionPath);
-    workspace.Dispose();
+    watcher?.Dispose();
+    NavDiscovery.DeleteDiscoveryFile(solutionPath, Environment.ProcessId);
+    (workspace as IDisposable)?.Dispose();
     SafeConsoleError("[csnav] Daemon stopped.");
     Program.LogDaemonStopped(app.Logger);
 });

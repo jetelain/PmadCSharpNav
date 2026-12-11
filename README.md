@@ -17,6 +17,7 @@ A high-performance, machine-oriented C# code navigation engine designed for AI c
 - **Fast Public API Search**: Search declarations and external dependencies (NuGet/BCL) with wildcard patterns and MVID-keyed disk caching.
 - **Deep Member Exploration**: Inspect type signatures, inheritance, interfaces, constructors, methods, properties, and doc comments with partial class support.
 - **External Library Decompiler**: Built on `ICSharpCode.Decompiler` (ILSpy) to decompile external types and methods, automatically resolving reference assemblies (`Microsoft.NETCore.App.Ref`) to runtime implementation assemblies.
+- **Arbitrary NuGet Package & Offline `NUGET_PACKAGES` Support**: Search remote/local NuGet feeds (`csnav packages`), view package Markdown READMEs (`csnav readme`), and run `search`, `inspect`, or `decompile` against any arbitrary `--package <Id[@Version]>` (including 1-hop dependencies and `nuget.config` feeds) or automatically fall back to `NUGET_PACKAGES` on unrestored/read-only workspaces with actionable `server status` restore diagnostics.
 - **Agent-Friendly Output Formats**: Choose between concise human `text`, clean `markdown`, or dense token-efficient `json`.
 
 ---
@@ -198,9 +199,29 @@ csnav decompile --type "System.Uri"
 
 # Decompile specific member
 csnav decompile --type "System.Uri" --member "IsLoopback"
+
+# Decompile from any arbitrary NuGet package (even outside a solution)
+csnav decompile --package Polly@8.4.2 --symbol "Polly.ResiliencePipeline.ExecuteAsync"
 ```
 
-#### 7. `server` — Manage Background Daemon
+#### 7. `package` (`package search` / `packages`, `package readme` / `readme`, `package clean`) — NuGet Package Discovery, README & Cache
+Explore arbitrary NuGet packages without modifying your solution or polluting `~/.nuget/packages`:
+```bash
+# Search NuGet feeds
+csnav packages "jwt" --sort-by downloads
+
+# Read a package's Markdown README
+csnav readme Polly@8.4.2
+
+# Search APIs or inspect types in an arbitrary package
+csnav search "*Retry*" --package Polly@8.4.2
+csnav inspect --package MediatR@12.4.1 --type IMediator --no-inherited
+
+# Clear csnav's isolated package cache
+csnav package clean
+```
+
+#### 8. `server` — Manage Background Daemon
 Control and inspect the background daemon for the active solution:
 ```bash
 # Check daemon status

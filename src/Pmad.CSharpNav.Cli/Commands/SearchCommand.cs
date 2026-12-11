@@ -17,6 +17,10 @@ public static class SearchCommand
         var accessOption = new Option<string>("--access") { Description = "Filter by accessibility: public (default), internal, or all", DefaultValueFactory = _ => "public" };
         var limitOption = new Option<int>("--limit") { Description = "Maximum number of results to return", DefaultValueFactory = _ => 50 };
         var offsetOption = new Option<int>("--offset") { Description = "Offset for pagination", DefaultValueFactory = _ => 0 };
+        var assemblyOption = new Option<string?>("--assembly") { Description = "Filter search results to a specific assembly name (also probes NUGET_PACKAGES offline)" };
+        var packageOption = new Option<string?>("--package") { Description = "NuGet package to search APIs within, backed by NUGET_PACKAGES offline cache or NuGet feeds (e.g. Polly@8.4.2)" };
+        var packageVersionOption = new Option<string?>("--package-version") { Description = "Explicit NuGet package version (alternative to inline @version)" };
+        var nugetSourceOption = new Option<string?>("--nuget-source") { Description = "NuGet feed URL, directory, or configured source name" };
 
         var cmd = new Command("search", "Search public API signatures and symbols");
         cmd.Aliases.Add("api");
@@ -30,6 +34,10 @@ public static class SearchCommand
         cmd.Add(accessOption);
         cmd.Add(limitOption);
         cmd.Add(offsetOption);
+        cmd.Add(assemblyOption);
+        cmd.Add(packageOption);
+        cmd.Add(packageVersionOption);
+        cmd.Add(nugetSourceOption);
 
         cmd.SetAction(async (parseResult, ct) =>
         {
@@ -41,6 +49,10 @@ public static class SearchCommand
             var access = parseResult.GetValue(accessOption) ?? "public";
             var limit = parseResult.GetValue(limitOption);
             var offset = parseResult.GetValue(offsetOption);
+            var assembly = parseResult.GetValue(assemblyOption);
+            var package = parseResult.GetValue(packageOption);
+            var packageVersion = parseResult.GetValue(packageVersionOption);
+            var nugetSource = parseResult.GetValue(nugetSourceOption);
 
             var specifiedSolution = parseResult.GetValue(globals.SolutionOption);
             var framework = parseResult.GetValue(globals.FrameworkOption);
@@ -49,15 +61,32 @@ public static class SearchCommand
             var useColor = ConsoleColorizer.ShouldUseColor(noColor);
             var theme = useColor ? ColorTheme.Default : ColorTheme.None;
 
+            var hasPackage = !string.IsNullOrWhiteSpace(package);
+            if (!hasPackage && (!string.IsNullOrWhiteSpace(packageVersion) || !string.IsNullOrWhiteSpace(nugetSource)))
+            {
+                await OutputFormatter.WriteLocalErrorAsync("INVALID_REQUEST", "--package-version and --nuget-source require --package.", format, theme);
+                return 1;
+            }
+
+            if (hasPackage && string.IsNullOrWhiteSpace(pattern) && string.IsNullOrWhiteSpace(doc))
+            {
+                pattern = "*";
+            }
+
             if (string.IsNullOrWhiteSpace(pattern) && string.IsNullOrWhiteSpace(doc))
             {
-                await Console.Error.WriteLineAsync($"{theme.Error("Error:")} Either search pattern or --doc must be specified.");
+                await OutputFormatter.WriteLocalErrorAsync("INVALID_REQUEST", "Either search pattern or --doc must be specified.", format, theme);
                 return 1;
             }
 
             try
             {
-                var solutionPath = NavDaemonClient.ResolveSolutionPath(specifiedSolution);
+                var allowStandalone = hasPackage ||
+                    (!string.IsNullOrWhiteSpace(assembly) &&
+                     string.IsNullOrWhiteSpace(project) &&
+                     !string.Equals(scope, "source", StringComparison.OrdinalIgnoreCase) &&
+                     !string.Equals(scope, "solution", StringComparison.OrdinalIgnoreCase));
+                var solutionPath = NavDaemonClient.ResolveSolutionPath(specifiedSolution, allowStandalone: allowStandalone);
                 var req = new SearchApiRequest(
                     Pattern: pattern,
                     Doc: doc,
@@ -67,7 +96,12 @@ public static class SearchCommand
                     Framework: framework,
                     Limit: limit,
                     Offset: offset,
-                    Project: project);
+                    Project: project,
+                    Assembly: assembly,
+                    Package: package,
+                    NuGetSource: nugetSource,
+                    WorkingDirectory: Directory.GetCurrentDirectory(),
+                    PackageVersion: packageVersion);
 
                 var response = await client.PostAsync<SearchApiRequest, SearchApiResponse>(
                     solutionPath, "/api/api-search", req, ct);
@@ -78,15 +112,7 @@ public static class SearchCommand
             }
             catch (NavClientException ex)
             {
-                if (format.Equals("json", StringComparison.OrdinalIgnoreCase))
-                {
-                    var errResponse = new ErrorResponse(Error: ex.Code, Message: ex.Message, Code: ex.Code, Candidates: ex.Candidates);
-                    Console.WriteLine(NavJsonSerializer.Serialize(errResponse));
-                }
-                else
-                {
-                    await Console.Error.WriteLineAsync($"{theme.Error($"Error [{ex.Code}]:")} {ex.Message}");
-                }
+                await OutputFormatter.WriteNavClientErrorAsync(ex, format, theme);
                 return 1;
             }
             catch (Exception ex)

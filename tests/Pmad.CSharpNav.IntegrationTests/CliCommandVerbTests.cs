@@ -20,6 +20,9 @@ public sealed class CliCommandVerbTests
         root.Add(SearchCommand.Create(globals, client));
         root.Add(InspectCommand.Create(globals, client));
         root.Add(DecompileCommand.Create(globals, client));
+        root.Add(PackageCommand.Create(globals, client));
+        root.Add(PackageCommand.CreatePackagesAlias(globals, client));
+        root.Add(PackageCommand.CreateReadmeAlias(globals, client));
         root.Add(ServerCommand.Create(globals, client));
         return root;
     }
@@ -113,6 +116,26 @@ public sealed class CliCommandVerbTests
         cmd.Parents.Should().Contain(p => p.Name == "server");
     }
 
+    [Theory]
+    [InlineData("package search jwt")]
+    [InlineData("package search \"csv parser\" --prerelease --exact-match --sort-by downloads --limit 10 --offset 5 --nuget-source https://api.nuget.org/v3/index.json")]
+    [InlineData("packages polly --sort-by name")]
+    [InlineData("package readme Polly@8.4.2 --package-version 8.4.2 --nuget-source MyGet")]
+    [InlineData("readme MediatR")]
+    [InlineData("package clean")]
+    [InlineData("package clean --format json")]
+    [InlineData("search --package Bogus --kind type")]
+    [InlineData("search *Retry* --package Polly@8.4.2 --nuget-source local")]
+    [InlineData("inspect --package MediatR@12.4.1 --type IMediator --no-inherited")]
+    [InlineData("decompile --package Polly@8.4.2 --symbol Polly.ResiliencePipeline.ExecuteAsync")]
+    public void Package_Commands_And_Options_Parse_Successfully(string commandLine)
+    {
+        var root = CreateTestRoot();
+        var parseResult = root.Parse(commandLine);
+
+        parseResult.Errors.Should().BeEmpty();
+    }
+
 #pragma warning disable CS0618 // Type or member is obsolete
     [Fact]
     public void Obsolete_Command_Factories_Remain_Functional()
@@ -133,4 +156,61 @@ public sealed class CliCommandVerbTests
         explore.Aliases.Should().Contain("explore");
     }
 #pragma warning restore CS0618
+
+    [Fact]
+    public void PackageCommand_CleanPackagesCache_DoesNotDoubleCountLockedFiles_OrCountEmptyDirs()
+    {
+        var tempCache = Path.Combine(Path.GetTempPath(), "csnav_clean_test_" + Guid.NewGuid().ToString("N"));
+        try
+        {
+            var lockedDllDir = Path.Combine(tempCache, "polly", "8.4.2", "lib", "net8.0");
+            Directory.CreateDirectory(lockedDllDir);
+            var lockedFile = Path.Combine(lockedDllDir, "Polly.dll");
+            File.WriteAllBytes(lockedFile, [1, 2, 3, 4]);
+
+            // Empty package directory (no files, no versions)
+            Directory.CreateDirectory(Path.Combine(tempCache, "emptypkg"));
+
+            using (var lockHandle = new FileStream(lockedFile, FileMode.Open, FileAccess.ReadWrite, FileShare.None))
+            {
+                var result = PackageCommand.CleanPackagesCache(tempCache);
+                result.SkippedFiles.Should().Be(1);
+                result.RemovedPackages.Should().Be(0);
+            }
+
+            // Once unlocked, cleaning removes the package version once (not counting emptypkg)
+            var finalResult = PackageCommand.CleanPackagesCache(tempCache);
+            finalResult.SkippedFiles.Should().Be(0);
+            finalResult.RemovedPackages.Should().Be(1);
+            finalResult.ReclaimedBytes.Should().Be(4);
+        }
+        finally
+        {
+            if (Directory.Exists(tempCache))
+            {
+                Directory.Delete(tempCache, recursive: true);
+            }
+        }
+    }
+
+    [Fact]
+    public void NavDaemonClient_RejectsStandaloneSentinel_WhenNotAllowed_AndBypassesWmiOnProxyEnv()
+    {
+        var act = () => NavDaemonClient.ResolveSolutionPath(Pmad.CSharpNav.Contracts.NavConstants.StandaloneSolutionSentinel, allowStandalone: false);
+        act.Should().Throw<InvalidOperationException>().WithMessage("*requires a C# solution*");
+
+        NavDaemonClient.ResolveSolutionPath(Pmad.CSharpNav.Contracts.NavConstants.StandaloneSolutionSentinel, allowStandalone: true)
+            .Should().Be(Pmad.CSharpNav.Contracts.NavConstants.StandaloneSolutionSentinel);
+
+        var prevProxy = Environment.GetEnvironmentVariable("HTTPS_PROXY");
+        try
+        {
+            Environment.SetEnvironmentVariable("HTTPS_PROXY", "http://127.0.0.1:8888");
+            NavDaemonClient.ShouldBypassWmiForEnvironment().Should().BeTrue();
+        }
+        finally
+        {
+            Environment.SetEnvironmentVariable("HTTPS_PROXY", prevProxy);
+        }
+    }
 }

@@ -1,6 +1,6 @@
 ---
 name: csharp-nav
-description: "Default C# navigation for AI agents — prefer this over grep/rg for any symbol-level question: where a type or member is defined, who references or calls it, which types implement an interface, what a type's members/public API are, or what an external BCL/NuGet type does (csnav decompiles sources that are not in the repo). Resolves symbols across the whole solution including .razor and .cshtml, filters by symbol kind and access level, and emits deterministic JSON for programmatic chaining. Fall back to rg only for literal strings, comments, config values, and non-C# files."
+description: "Default C# navigation for AI agents — prefer this over grep/rg for any symbol-level question: where a type or member is defined, who references or calls it, which types implement an interface, what a type's members/public API are, or what an external BCL/NuGet type does (csnav searches, reads READMEs, inspects, and decompiles arbitrary NuGet packages even outside a solution). Resolves symbols across the whole solution including .razor and .cshtml, filters by symbol kind and access level, and emits deterministic JSON for programmatic chaining. Fall back to rg only for literal strings, comments, config values, and non-C# files."
 ---
 
 # C# Code Navigation with `csnav`
@@ -9,7 +9,7 @@ description: "Default C# navigation for AI agents — prefer this over grep/rg f
 
 Always prefer `csnav` over `grep` / `rg` when the task is a C# symbol question (*"where is X defined"*, *"find references/usages of X"*, *"what implements I"*, *"list members or public API of T"*, *"show type hierarchy"*, *"what does System.X do"*):
 - **Semantic Awareness**: Understands inheritance, overrides, interface implementations, and call sites without noise from comments, strings, or similarly named variables.
-- **Decompiles External BCL & NuGet Sources**: Inspects implementation code of framework and package types that are not in the repository (impossible with `grep`/`rg`).
+- **Decompiles External BCL & NuGet Sources**: Inspects implementation code of framework and package types that are not in the repository (impossible with `grep`/`rg`), and explores **any arbitrary NuGet package** (`packages`, `readme`, and `--package` on `search`/`inspect`/`decompile`) even without a solution or prior `dotnet restore` (reading directly from `NUGET_PACKAGES` offline when available).
 - **First-Class Razor & CSHTML Support**: Transparently navigates Blazor components (`.razor`) and ASP.NET Core views (`.cshtml`). Roslyn source generator output and mapped line spans (`#line`) are translated back to original files with exact line numbers and disk code snippets.
 - **Token Efficiency & Chaining**: Filters by symbol kind and accessibility, and returns deterministic `--format json` for programmatic chaining or clean `--format markdown` summaries.
 - **Warm Daemon**: Solutions are kept indexed in memory and automatically kept in sync via file watchers (no manual `sync` subcommand is needed).
@@ -148,10 +148,18 @@ csnav search "*Order*" --kind class,record --scope solution --format json
 
 # Search within XML documentation comments (summary, remarks, param, returns)
 csnav search --doc "calculates sha256" --scope solution --format markdown
+
+# Search inside an arbitrary NuGet package (defaults to "*" when pattern and --doc are omitted)
+csnav search "*Retry*" --package Polly@8.4.2 --format json
+csnav search --package Bogus --kind type --format json
 ```
 
 **Key Options:**
-- `<pattern>`: Positional search pattern (e.g. `Order*`, `*Repository`, `Find*`). Optional when `--doc` is provided.
+- `<pattern>`: Positional search pattern (e.g. `Order*`, `*Repository`, `Find*`). Optional when `--doc` or `--package` is provided (defaults to `*` when `--package` is set and pattern/`--doc` are omitted).
+- `--package <id[@version]>`: Search public APIs inside an arbitrary NuGet package backed by `NUGET_PACKAGES` offline cache or NuGet feeds (works even outside a solution or on unrestored workspaces; mutually exclusive with `--project` and `--scope source`/`solution`).
+- `--package-version <v>`: Optional explicit package version (alternative to inline `@version`).
+- `--nuget-source <source>`: Optional NuGet feed URL, local directory, or configured `nuget.config` source name.
+- `--assembly <name>`: Filter search results to a specific assembly name (also probes `NUGET_PACKAGES` offline when workspace is unrestored).
 - `--scope <all|solution|source|dependencies|<assembly-or-project>>`: `solution` (or `source`) for project sources only, `dependencies` for external assemblies only, `all` for both (default `all`), or a specific assembly/project name.
 - `--project <name>`: Restrict search to a specific project.
 - `--kind <kind>`: Case-insensitive declaration kind filter (comma-separated list supported). Accepted values:
@@ -180,10 +188,19 @@ csnav inspect --file "src/MyApp/OrderService.cs" --line 10 --column 15 --format 
 
 # Include internal and private members
 csnav inspect --type "MyApp.Services.OrderService" --access all --format json
+
+# Inspect a type inside an arbitrary NuGet package
+csnav inspect --package MediatR@12.4.1 --type IMediator --no-inherited --format json
+csnav inspect --package MediatR --package-version 12.4.1 --type IMediator --no-inherited --format json
+csnav inspect --assembly Newtonsoft.Json --type Newtonsoft.Json.JsonConvert --no-inherited --format json
 ```
 
 **Key Options:**
 - `--type <name-or-docId>`: Type name, fully qualified name, or `T:...` Doc-ID.
+- `--package <id[@version]>`: Inspect a type from an arbitrary NuGet package backed by `NUGET_PACKAGES` offline cache or NuGet feeds (mutually exclusive with `--file`).
+- `--package-version <v>`: Optional explicit package version (alternative to inline `@version`).
+- `--assembly <name>`: Filter to a specific assembly name (also probes `NUGET_PACKAGES` offline when workspace is unrestored).
+- `--nuget-source <source>`: Optional NuGet feed URL, local directory, or configured `nuget.config` source name.
 - `--file <path> [--line <int>] [--column <int>]`: Source file location containing the type declaration or reference.
 - `--no-inherited`: Show only members declared directly on this type (recommended to control output size).
 - `--access <public|internal|private|all>`: Minimum accessibility (default `public`).
@@ -209,18 +226,53 @@ csnav decompile --symbol "M:System.Uri.IsWellFormedUriString" --format markdown
 
 # Decompile NuGet package symbol
 csnav decompile --assembly "System.Text.Json" --type "System.Text.Json.JsonSerializer"
+
+# Decompile from an arbitrary NuGet package (resolves 1-hop dependencies automatically)
+csnav decompile --package Polly@8.4.2 --symbol "Polly.ResiliencePipeline.ExecuteAsync"
+csnav decompile --package Newtonsoft.Json --type JsonConvert --member SerializeObject
+csnav decompile --package Newtonsoft.Json --package-version 13.0.3 --type JsonConvert --member SerializeObject
 ```
 
 **Key Options:**
 - `--type <name-or-docId>`: Fully qualified type name (or `T:...` Doc-ID) to decompile.
 - `--member <name>`: Specific member name to decompile instead of the entire type (optional).
-- `--assembly <name>`: External assembly name (optional).
+- `--assembly <name>`: External assembly name (optional; also probes `NUGET_PACKAGES` offline when workspace is unrestored).
 - `--symbol <docId-or-name>`: Qualified symbol name or Doc-ID (`T:...`, `M:...`, `P:...`, `F:...`, `E:...`).
 - `--file <path> --line <int> [--column <int>]`: Resolve external symbol at a source call site and decompile it.
+- `--package <id[@version]>`: Resolve and decompile from an arbitrary NuGet package backed by `NUGET_PACKAGES` offline cache or NuGet feeds (mutually exclusive with `--file`).
+- `--package-version <v>`: Optional explicit package version (alternative to inline `@version`).
+- `--nuget-source <source>`: Optional NuGet feed URL, local directory, or configured `nuget.config` source name.
 
 ---
 
-### 7. `csnav server` — Daemon Management
+### 7. `csnav package` (top-level shorthands: `csnav packages`, `csnav readme`) — Arbitrary NuGet Discovery, README & Cache Management
+Discover NuGet packages, read package Markdown READMEs, and clean `csnav`'s isolated package cache (without touching `~/.nuget/packages` and works outside any solution in standalone mode).
+
+```bash
+# Search NuGet feeds for packages
+csnav package search "jwt"
+csnav packages "csv parser" --sort-by downloads --limit 10
+csnav packages "Dapper" --exact-match --format json
+csnav packages "System.CommandLine" --prerelease
+
+# Display a package's Markdown README (or fallback summary + project URL)
+csnav package readme MediatR
+csnav readme Polly@8.4.2
+csnav readme FluentValidation --format json
+
+# Clear csnav's isolated downloaded NuGet cache
+csnav package clean
+csnav package clean --format json
+```
+
+**Key Options:**
+- `package search` / `packages <query>`: Supports `--prerelease`, `--exact-match`, `--sort-by <relevance|downloads|name>`, `--nuget-source <source>`, `--limit <n>`, `--offset <n>`.
+- `package readme` / `readme <id[@version]>`: Supports `--package-version <v>` and `--nuget-source <source>`.
+- `package clean`: Clears `csnav`'s dedicated cache directory directly without starting a daemon.
+
+---
+
+### 8. `csnav server` — Daemon Management
 Controls the warm background daemon managing the Roslyn workspace.
 
 ```bash
@@ -242,18 +294,20 @@ csnav server stop
 
 ## Pagination & JSON Output Contract
 
-When `--format json` is used, list-returning commands (`search`, `definition`, `implementations`, `references`, `inspect`) return a consistent pagination and metadata envelope:
+When `--format json` is used, list-returning commands (`search`, `definition`, `implementations`, `references`, `inspect`, `package search`/`packages`) return a consistent pagination and metadata envelope:
 
 | Field | Type | Description |
 | :--- | :--- | :--- |
-| `totalMatches` / `totalDefinitions` / `totalImplementations` / `totalReferences` / `totalMembers` | `int` | Total matching items across the workspace before pagination. |
+| `totalMatches` / `totalDefinitions` / `totalImplementations` / `totalReferences` / `totalMembers` | `int` | Total matching items before pagination (`packages` in single-feed `relevance` mode reports items through the current page; check `truncated` / `nextOffset` for more). |
 | `offset` | `int` | 0-based starting index of the returned page. |
-| `limit` | `int` | Maximum page size requested (default `50`, clamped to `1..500`). |
-| `truncated` | `bool` | `true` when additional items exist beyond this page (`offset + count < total`). |
+| `limit` | `int` | Maximum page size requested (default `50`, clamped to `1..500`; `packages` defaults to `20`, clamped to `1..100`). |
+| `truncated` | `bool` | `true` when additional items exist beyond this page (`offset + count < total` or more feed items exist). |
 | `nextOffset` | `int?` | Exact value to pass to `--offset <nextOffset>` for the next page (present when `truncated: true`, omitted when `false`). |
 | `indexState` | `string` | (`search` only) `"ready"` when external assembly indexing is complete. |
-| `snapshotVersion` | `long?` | Monotonically increasing workspace snapshot version. |
+| `snapshotVersion` | `long?` | Monotonically increasing workspace snapshot version (omitted in standalone mode). |
 | `stale` | `bool?` | `true` only while a background workspace reload is in progress; omitted otherwise. |
+| `packageId` / `packageVersion` / `targetFramework` / `packageVersionSource` | `string?` | (`search`, `inspect`, `decompile`) Resolved NuGet package metadata when inspecting `--package` or offline `NUGET_PACKAGES` fallback. |
+| `hint` / `workspaceRestored` / `nuGetPackagesPath` | `string?` / `bool?` | (`search` on unrestored workspace miss) Actionable restore/offline fallback diagnostics. |
 
 **Deterministic Pagination Loop:**
 1. Run command with `--limit 50 --offset 0 --format json`.
@@ -264,6 +318,9 @@ Result items in `--format json` include stable location and identity fields desi
 - `search` results (`results[]`): `name`, `kind`, `signature`, `containingType`, `assembly`, `isExternal`, `summary`, `file`, `line`, `endLine`, `symbolId`.
 - `definition` (`target` & `definitions[]`): `target.definedIn`, `target.line`, and item `file`, `line`, `column`, `endLine`, `kind`, `containingType`, `containingMember`, `assemblyName`, `isMetadata`, `isGenerated`, `snippet`, `symbolId`.
 - `implementations` (`target` & `implementations[]`) & `references` (`target` & `references[]`): `target.definedIn`, `target.line`, and item `file`, `line`, `column`, `kind`, `containingType`, `containingMember`, `isGenerated`, `snippet`.
+- `packages` (`results[]`): `id`, `version`, `description`, `authors`, `totalDownloads`, `projectUrl`, `tags`, `verified`.
+- `readme`: `packageId`, `version`, `found`, `content`, `fallbackSummary`, `projectUrl`.
+- `package clean`: `cacheDirectory`, `removedPackages`, `reclaimedBytes`, `skippedFiles`.
 
 **Chaining Workflow (`search` → `inspect` / `definition` → `references`):**
 - Pass `symbolId` (e.g. `"T:..."` or `"M:..."`) from `search` or `definition` directly into `--symbol <symbolId>` of `definition`, `implementations`, `references`, or `decompile` for zero-ambiguity resolution.
@@ -276,6 +333,15 @@ Result items in `--format json` include stable location and identity fields desi
 ### Cold-Start Cost vs. Warm Queries
 - **First Query (Cold Start)**: Automatically spawns the background daemon and blocks while Roslyn loads and compiles the solution (`stderr` prints `[csnav] Starting background daemon...` and `[csnav] Daemon ready...`). **Give the first command a generous timeout (e.g. `120s`–`300s` on large solutions).**
 - **Subsequent Queries (Warm Daemon)**: Answered from the in-memory Roslyn snapshot in milliseconds.
+
+### Unrestored Workspaces & Offline `NUGET_PACKAGES` Support
+When a repository has **not** been restored (`obj/project.assets.json` is missing), Roslyn cannot resolve NuGet references from the workspace compilation alone:
+- **`csnav server status`** reports `isRestored: false`, `unrestoredProjectCount`, `unrestoredProjects`, and `restoreHint`.
+- **Automatic `NUGET_PACKAGES` Fallback**: `decompile`, `inspect`, and `search` automatically probe `NUGET_PACKAGES` (falling back to `~/.nuget/packages`) in strictly read-only, offline mode using `--assembly` names and workspace `<PackageReference>` / `Directory.Packages.props` (`<PackageVersion>`) declarations.
+- **Explicit `--package <id[@version]>`**: Resolves directly from `NUGET_PACKAGES` using version priority: explicit version -> `.csproj` `<PackageReference>` / `Directory.Packages.props` -> highest cached version (`cache-latest` is noted in output). Always prefers `lib/<tfm>` over `ref/` so decompilation returns real IL bodies.
+- **Actionable Diagnostics & Recovery**: When an external symbol cannot be resolved in an unrestored workspace, JSON `ErrorResponse` includes `workspaceRestored: false`, `nuGetPackagesPath`, and `hint` (and markdown/text `stderr` prints the `Error [CODE]:` message and `Hint:` line):
+  - **Writable workspace**: run `dotnet restore` followed by `csnav server reload`.
+  - **Read-only / offline sandbox**: pass `--package <PackageId>` (or `--assembly <AssemblyName>`) to inspect/decompile directly from `NUGET_PACKAGES`.
 
 ### Diagnosing & Recovering a Stuck or Unhealthy Daemon
 - **Symptoms**:
@@ -294,11 +360,12 @@ Result items in `--format json` include stable location and identity fields desi
 
 ## Common Pitfalls & Gotchas
 
-1. **Arguments are named flags, not positionals** (except `search <pattern>`):
+1. **Arguments are named flags, not positionals** (except `search <pattern>`, `packages <query>`, and `readme <package>`):
    - ❌ `csnav references "OrderService"` (fails)
    - ✅ `csnav references --symbol "OrderService"`
    - ✅ `csnav inspect --type "OrderService"`
-   - ✅ `csnav search "*OrderService*"` (`search` is the only command with a positional `<pattern>` argument)
+   - ✅ `csnav search "*OrderService*"`
+   - ✅ `csnav packages "Polly"` / `csnav readme "Polly@8.4.2"`
 2. **Controlling output size on `inspect` and `decompile`**:
    - For `inspect`, prefer `--no-inherited` (excludes `System.Object` / base members) and `--access public` (default) before using `--limit`.
    - For `decompile`, pass `--member <MemberName>` whenever you only need a single method or property rather than decompiling an entire class.
@@ -325,8 +392,10 @@ Result items in `--format json` include stable location and identity fields desi
    - Before modifying a method, run `csnav references --symbol <MethodName> --exclude-tests` (or `csnav refs`) to see all production call sites.
    - Run `csnav references --symbol <MethodName>` without `--exclude-tests` to see which unit tests need updating.
 
-4. **Investigating External Dependencies:**
-   - Use `csnav decompile --type <ExternalType> [--member <Member>]` to inspect the actual implementation when debugging third-party library behavior or framework internals.
+4. **Investigating External & Arbitrary NuGet Dependencies:**
+   - Use `csnav packages "<query>"` and `csnav readme <PackageId>` to discover libraries and read their official README before adding dependencies.
+   - Use `csnav search --package <Id[@Version]>`, `csnav inspect --package <Id[@Version]> --type <Type>`, and `csnav decompile --package <Id[@Version]> --type <Type> [--member <Member>]` to inspect APIs and implementations of any NuGet package (even outside a solution).
+   - For workspace dependencies or BCL types, `csnav decompile --type <ExternalType> [--member <Member>]` works directly.
 
 5. **Navigating Blazor & Razor Files (`.razor`, `.cshtml`):**
    - Pass `.razor` or `.cshtml` files directly to `--file` for `definition`, `implementations`, or `references`.

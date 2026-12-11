@@ -8,15 +8,26 @@ public sealed class FakeWorkspaceSnapshot : IWorkspaceSnapshot
     public long SnapshotVersion { get; set; } = 1;
     public string SolutionPath { get; set; } = "C:/fake/solution.sln";
     public bool IsStale { get; set; }
+    public WorkspaceRestoreInfo? RestoreInfo { get; set; }
 }
 
 public sealed class FakeSolutionWorkspace : ISolutionWorkspace
 {
     public string State { get; set; } = "ready";
     public IWorkspaceSnapshot Snapshot { get; set; } = new FakeWorkspaceSnapshot();
+    public bool ReturnNullCurrentSnapshot { get; set; }
+    public WorkspaceRestoreInfo? RestoreInfo { get; set; }
+
+    public IWorkspaceSnapshot? TryGetCurrentSnapshot() =>
+        ReturnNullCurrentSnapshot ? null : Snapshot;
+
+    public WorkspaceRestoreInfo? GetRestoreInfo() =>
+        (ReturnNullCurrentSnapshot ? null : Snapshot.RestoreInfo) ?? RestoreInfo;
 
     public Task<IWorkspaceSnapshot> GetCurrentSnapshotAsync(CancellationToken ct = default) =>
-        Task.FromResult(Snapshot);
+        ReturnNullCurrentSnapshot
+            ? throw new Pmad.CSharpNav.Application.Exceptions.NavException("SOLUTION_REQUIRED", "Solution required.")
+            : Task.FromResult(Snapshot);
 
     public Task<IWorkspaceSnapshot> SyncDocumentAsync(string filePath, string? content = null, CancellationToken ct = default) =>
         Task.FromResult(Snapshot);

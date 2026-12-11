@@ -81,7 +81,8 @@ public static class RoslynLocator
             {
                 if (assemblyName.Name != null &&
                     (assemblyName.Name.StartsWith("Microsoft.Build", StringComparison.OrdinalIgnoreCase) ||
-                     assemblyName.Name.StartsWith("Microsoft.CodeAnalysis.Workspaces.MSBuild", StringComparison.OrdinalIgnoreCase)))
+                     assemblyName.Name.StartsWith("Microsoft.CodeAnalysis.Workspaces.MSBuild", StringComparison.OrdinalIgnoreCase) ||
+                     assemblyName.Name.Equals("NuGet.Frameworks", StringComparison.OrdinalIgnoreCase)))
                 {
                     var candidate = Path.Combine(sdkDir, assemblyName.Name + ".dll");
                     if (File.Exists(candidate))
@@ -147,8 +148,7 @@ public static class RoslynLocator
 
             try
             {
-                var versionDirs = Directory.GetDirectories(sdkDir)
-                    .OrderByDescending(d => Path.GetFileName(d), StringComparer.OrdinalIgnoreCase);
+                var versionDirs = OrderSdkVersionDirectories(Directory.GetDirectories(sdkDir), Environment.Version.Major);
 
                 foreach (var dir in versionDirs)
                 {
@@ -165,5 +165,48 @@ public static class RoslynLocator
         }
 
         return null;
+    }
+
+    internal static IEnumerable<string> OrderSdkVersionDirectories(IEnumerable<string> directories, int preferredMajor)
+    {
+        return directories
+            .Select(d => (Path: d, Parsed: ParseSdkVersion(Path.GetFileName(d))))
+            .OrderByDescending(x => x.Parsed.HasValue ? 1 : 0)
+            .ThenByDescending(x => x.Parsed.HasValue && x.Parsed.Value.Major == preferredMajor ? 1 : 0)
+            .ThenByDescending(x => x.Parsed?.Major ?? -1)
+            .ThenByDescending(x => x.Parsed?.Minor ?? -1)
+            .ThenByDescending(x => x.Parsed?.Patch ?? -1)
+            .ThenByDescending(x => x.Parsed?.IsStable == true ? 1 : 0)
+            .ThenByDescending(x => Path.GetFileName(x.Path), StringComparer.OrdinalIgnoreCase)
+            .Select(x => x.Path);
+    }
+
+    private static (int Major, int Minor, int Patch, bool IsStable)? ParseSdkVersion(string? name)
+    {
+        if (string.IsNullOrWhiteSpace(name))
+        {
+            return null;
+        }
+
+        var dashIdx = name.IndexOf('-');
+        var core = dashIdx >= 0 ? name[..dashIdx] : name;
+        var parts = core.Split('.');
+        if (parts.Length < 2 || parts.Length > 4)
+        {
+            return null;
+        }
+
+        if (!int.TryParse(parts[0], out var major) || !int.TryParse(parts[1], out var minor))
+        {
+            return null;
+        }
+
+        var patch = 0;
+        if (parts.Length >= 3 && !int.TryParse(parts[2], out patch))
+        {
+            return null;
+        }
+
+        return (major, minor, patch, dashIdx < 0);
     }
 }
