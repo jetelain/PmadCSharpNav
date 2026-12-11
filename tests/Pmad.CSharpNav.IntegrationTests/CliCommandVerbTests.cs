@@ -171,11 +171,30 @@ public sealed class CliCommandVerbTests
             // Empty package directory (no files, no versions)
             Directory.CreateDirectory(Path.Combine(tempCache, "emptypkg"));
 
-            using (var lockHandle = new FileStream(lockedFile, FileMode.Open, FileAccess.ReadWrite, FileShare.None))
+            if (OperatingSystem.IsWindows())
             {
+                using var lockHandle = new FileStream(lockedFile, FileMode.Open, FileAccess.ReadWrite, FileShare.None);
                 var result = PackageCommand.CleanPackagesCache(tempCache);
                 result.SkippedFiles.Should().Be(1);
                 result.RemovedPackages.Should().Be(0);
+            }
+            else if ((OperatingSystem.IsLinux() || OperatingSystem.IsMacOS()) &&
+                     !string.Equals(Environment.UserName, "root", StringComparison.Ordinal))
+            {
+                File.SetUnixFileMode(lockedDllDir, UnixFileMode.UserRead | UnixFileMode.UserExecute);
+                try
+                {
+                    var result = PackageCommand.CleanPackagesCache(tempCache);
+                    result.SkippedFiles.Should().Be(1);
+                    result.RemovedPackages.Should().Be(0);
+                }
+                finally
+                {
+                    if (Directory.Exists(lockedDllDir))
+                    {
+                        File.SetUnixFileMode(lockedDllDir, UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute);
+                    }
+                }
             }
 
             // Once unlocked, cleaning removes the package version once (not counting emptypkg)
@@ -188,6 +207,10 @@ public sealed class CliCommandVerbTests
         {
             if (Directory.Exists(tempCache))
             {
+                if ((OperatingSystem.IsLinux() || OperatingSystem.IsMacOS()) && Directory.Exists(Path.Combine(tempCache, "polly", "8.4.2", "lib", "net8.0")))
+                {
+                    File.SetUnixFileMode(Path.Combine(tempCache, "polly", "8.4.2", "lib", "net8.0"), UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute);
+                }
                 Directory.Delete(tempCache, recursive: true);
             }
         }

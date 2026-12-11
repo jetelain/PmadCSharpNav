@@ -749,8 +749,14 @@ public sealed class NuGetPackageReviewFixTests : IDisposable
         WorkspaceProjectInspector.Inspect(null, standalonePropsDir).TargetFrameworks.Should().Equal(["net8.0"]);
 
         // RoslynLocator numeric SDK version ordering (10.0.100 before 9.0.200)
+        var sdkRoot = Path.Combine(_tempRoot, "sdk");
         var orderedSdks = RoslynLocator.OrderSdkVersionDirectories(
-            ["C:\\sdk\\8.0.400", "C:\\sdk\\9.0.200", "C:\\sdk\\10.0.100-rc.1", "C:\\sdk\\10.0.100"],
+            [
+                Path.Combine(sdkRoot, "8.0.400"),
+                Path.Combine(sdkRoot, "9.0.200"),
+                Path.Combine(sdkRoot, "10.0.100-rc.1"),
+                Path.Combine(sdkRoot, "10.0.100")
+            ],
             preferredMajor: 10).ToList();
         Path.GetFileName(orderedSdks[0]).Should().Be("10.0.100");
         Path.GetFileName(orderedSdks[1]).Should().Be("10.0.100-rc.1");
