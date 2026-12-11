@@ -107,12 +107,17 @@ public sealed class NavDaemonClient : IDisposable
                 {
                     await progress.WriteLineAsync($"[csnav] Daemon contract version mismatch (expected {NavConstants.CurrentContractVersion}, found {info.Version}). Restarting daemon...");
                 }
-                await StopDaemonAsync(fullPath, ct);
+                await StopDaemonUnlockedAsync(fullPath, ct);
                 info = null;
             }
-            else if (IsProcessAlive(info.Pid) && await PingHealthAsync(info, ct))
+            else if (IsProcessAlive(info.Pid))
             {
-                return info;
+                if (await PingHealthAsync(info, ct))
+                {
+                    return info;
+                }
+
+                await StopDaemonUnlockedAsync(fullPath, ct);
             }
         }
 
@@ -403,11 +408,35 @@ public sealed class NavDaemonClient : IDisposable
     public async Task<bool> StopDaemonAsync(string solutionPath, CancellationToken ct = default)
     {
         var fullPath = NormalizeSolutionPath(solutionPath);
+        using var fileLock = await AcquireSolutionLockAsync(fullPath, TimeSpan.FromSeconds(15), ct);
+        return await StopDaemonUnlockedAsync(fullPath, ct);
+    }
+
+    private async Task<bool> StopDaemonUnlockedAsync(string fullPath, CancellationToken ct)
+    {
         var info = await NavDiscovery.ReadDiscoveryFileAsync(fullPath, ct);
-        if (info == null || !IsProcessAlive(info.Pid) || !await PingHealthAsync(info, ct))
+        if (info == null)
         {
-            NavDiscovery.DeleteDiscoveryFile(fullPath, info?.Pid);
             return false;
+        }
+
+        if (!IsProcessAlive(info.Pid))
+        {
+            NavDiscovery.DeleteDiscoveryFile(fullPath, info.Pid);
+            return false;
+        }
+
+        if (!await PingHealthAsync(info, ct))
+        {
+            if (!IsLikelyDaemonProcess(info.Pid, info.StartedAt))
+            {
+                NavDiscovery.DeleteDiscoveryFile(fullPath, info.Pid);
+                return false;
+            }
+
+            TryKillProcess(info.Pid);
+            NavDiscovery.DeleteDiscoveryFile(fullPath, info.Pid);
+            return true;
         }
 
         try
@@ -438,20 +467,58 @@ public sealed class NavDaemonClient : IDisposable
 
         if (IsProcessAlive(info.Pid))
         {
-            try
-            {
-                using var proc = Process.GetProcessById(info.Pid);
-                proc.Kill(entireProcessTree: false);
-                proc.WaitForExit(1000);
-            }
-            catch
-            {
-                // Process may have exited concurrently or lack permission
-            }
+            TryKillProcess(info.Pid);
         }
 
         NavDiscovery.DeleteDiscoveryFile(fullPath, info.Pid);
         return true;
+    }
+
+    internal static bool IsLikelyDaemonProcess(int pid, DateTimeOffset discoveryStartedAt)
+    {
+        if (pid <= 0)
+        {
+            return false;
+        }
+
+        try
+        {
+            using var proc = Process.GetProcessById(pid);
+            if (proc.HasExited)
+            {
+                return false;
+            }
+
+            var name = proc.ProcessName;
+            if (!string.Equals(name, "dotnet", StringComparison.OrdinalIgnoreCase) &&
+                !string.Equals(name, "Pmad.CSharpNav.Server", StringComparison.OrdinalIgnoreCase))
+            {
+                return false;
+            }
+
+            var startUtc = proc.StartTime.ToUniversalTime();
+            var startedUtc = discoveryStartedAt.UtcDateTime;
+            return startUtc >= startedUtc.AddMinutes(-5) &&
+                   startUtc <= startedUtc.AddSeconds(30);
+        }
+        catch
+        {
+            return false;
+        }
+    }
+
+    private static void TryKillProcess(int pid)
+    {
+        try
+        {
+            using var proc = Process.GetProcessById(pid);
+            proc.Kill(entireProcessTree: false);
+            proc.WaitForExit(1000);
+        }
+        catch
+        {
+            // Process may have exited concurrently or lack permission
+        }
     }
 
     public async Task ReloadSolutionAsync(string solutionPath, CancellationToken ct = default)

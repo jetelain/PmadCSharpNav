@@ -2,8 +2,10 @@ using System.Collections.Concurrent;
 using System.Collections.Immutable;
 using System.Reflection.PortableExecutable;
 using System.Runtime.InteropServices;
+using System.Text.RegularExpressions;
 using Microsoft.CodeAnalysis;
 using Microsoft.CodeAnalysis.CSharp;
+using NuGet.Versioning;
 using Pmad.CSharpNav.Application.Ports;
 using Pmad.CSharpNav.Infrastructure.Workspace;
 
@@ -18,8 +20,10 @@ internal sealed record PackageCompilationContext(
 /// Builds lightweight in-memory Roslyn compilations for arbitrary NuGet package assemblies
 /// without holding open OS file handles on the package cache.
 /// </summary>
-internal static class AdHocPackageCompilationFactory
+internal static partial class AdHocPackageCompilationFactory
 {
+    private const int MaxCachedFrameworks = 32;
+
     private static readonly StringComparer s_pathComparer = OperatingSystem.IsWindows()
         ? StringComparer.OrdinalIgnoreCase
         : StringComparer.Ordinal;
@@ -111,6 +115,27 @@ internal static class AdHocPackageCompilationFactory
         return new PackageCompilationContext(compilation, primaryRefs, depRefs);
     }
 
+    internal static bool IsValidSharedFrameworkName(string? name)
+    {
+        if (string.IsNullOrWhiteSpace(name))
+        {
+            return false;
+        }
+
+        var trimmed = name.Trim();
+        if (trimmed.Contains("..", StringComparison.Ordinal) ||
+            trimmed.Contains('/') ||
+            trimmed.Contains('\\') ||
+            trimmed.Contains(':') ||
+            trimmed.StartsWith('.') ||
+            trimmed.EndsWith('.'))
+        {
+            return false;
+        }
+
+        return SharedFrameworkNameRegex().IsMatch(trimmed);
+    }
+
     private static List<MetadataReference> LoadFrameworkReferences(IReadOnlyList<string>? frameworkReferences)
     {
         if (frameworkReferences == null || frameworkReferences.Count == 0)
@@ -121,20 +146,94 @@ internal static class AdHocPackageCompilationFactory
         var result = new List<MetadataReference>();
         foreach (var fwName in frameworkReferences)
         {
-            if (string.IsNullOrWhiteSpace(fwName) ||
-                string.Equals(fwName.Trim(), "Microsoft.NETCore.App", StringComparison.OrdinalIgnoreCase))
+            var trimmedName = fwName?.Trim();
+            if (!IsValidSharedFrameworkName(trimmedName) ||
+                string.Equals(trimmedName, "Microsoft.NETCore.App", StringComparison.OrdinalIgnoreCase))
             {
                 continue;
             }
 
+            if (s_frameworkReferencesCache.Count >= MaxCachedFrameworks)
+            {
+                s_frameworkReferencesCache.Clear();
+            }
+
             var lazyRefs = s_frameworkReferencesCache.GetOrAdd(
-                fwName.Trim(),
+                trimmedName!,
                 static name => new Lazy<List<MetadataReference>>(() => LoadSharedFrameworkReferences(name)));
-            result.AddRange(lazyRefs.Value);
+            var fwRefs = lazyRefs.Value;
+            if (fwRefs.Count == 0)
+            {
+                s_frameworkReferencesCache.TryRemove(KeyValuePair.Create(trimmedName!, lazyRefs));
+            }
+            else
+            {
+                result.AddRange(fwRefs);
+            }
         }
 
         return result;
     }
+
+    internal static string? ResolveSharedFrameworkVersionDirectory(
+        string sharedRootFullPath,
+        string frameworkName,
+        string runtimeVersionName)
+    {
+        if (string.IsNullOrWhiteSpace(sharedRootFullPath) || !IsValidSharedFrameworkName(frameworkName))
+        {
+            return null;
+        }
+
+        var trimmedFramework = frameworkName.Trim();
+        var sharedRootNormalized = Path.GetFullPath(sharedRootFullPath);
+        if (!sharedRootNormalized.EndsWith(Path.DirectorySeparatorChar))
+        {
+            sharedRootNormalized += Path.DirectorySeparatorChar;
+        }
+
+        var targetFwRoot = NuGetPackageResolver.FindSubdirectoryCaseInsensitive(sharedRootNormalized, trimmedFramework);
+        if (string.IsNullOrWhiteSpace(targetFwRoot) || !Directory.Exists(targetFwRoot))
+        {
+            return null;
+        }
+
+        var pathComparison = OperatingSystem.IsWindows() ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal;
+        var targetFwRootFull = Path.GetFullPath(targetFwRoot);
+        if (!targetFwRootFull.StartsWith(sharedRootNormalized, pathComparison))
+        {
+            return null;
+        }
+
+        if (!string.IsNullOrWhiteSpace(runtimeVersionName))
+        {
+            var exactVerDir = Path.Combine(targetFwRootFull, runtimeVersionName);
+            if (Directory.Exists(exactVerDir))
+            {
+                return exactVerDir;
+            }
+        }
+
+        var preferredMajor = NuGetVersion.TryParse(runtimeVersionName, out var parsedRuntimeVer)
+            ? parsedRuntimeVer.Major
+            : Environment.Version.Major;
+
+        return Directory.EnumerateDirectories(targetFwRootFull)
+            .Select(d =>
+            {
+                var dirName = Path.GetFileName(d);
+                return (Path: d, DirName: dirName, Parsed: NuGetVersion.TryParse(dirName, out var v) ? v : null);
+            })
+            .OrderByDescending(x => x.Parsed != null ? 1 : 0)
+            .ThenByDescending(x => x.Parsed != null ? GetMajorPriority(x.Parsed.Major, preferredMajor) : -1)
+            .ThenByDescending(x => x.Parsed)
+            .ThenByDescending(x => x.DirName, StringComparer.OrdinalIgnoreCase)
+            .Select(x => x.Path)
+            .FirstOrDefault();
+    }
+
+    private static int GetMajorPriority(int major, int preferredMajor) =>
+        major == preferredMajor ? 2 : (major < preferredMajor ? 1 : 0);
 
     private static List<MetadataReference> LoadSharedFrameworkReferences(string frameworkName)
     {
@@ -147,27 +246,16 @@ internal static class AdHocPackageCompilationFactory
 
         try
         {
-            var netCoreAppDir = Directory.GetParent(runtimeDir.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar));
+            var trimmedRuntimeDir = runtimeDir.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
+            var runtimeVerName = Path.GetFileName(trimmedRuntimeDir);
+            var netCoreAppDir = Directory.GetParent(trimmedRuntimeDir);
             var sharedRoot = netCoreAppDir?.Parent;
             if (sharedRoot == null || !sharedRoot.Exists)
             {
                 return refs;
             }
 
-            var targetFwRoot = Path.Combine(sharedRoot.FullName, frameworkName);
-            if (!Directory.Exists(targetFwRoot))
-            {
-                return refs;
-            }
-
-            var runtimeVerName = netCoreAppDir!.Name;
-            var exactVerDir = Path.Combine(targetFwRoot, runtimeVerName);
-            var selectedVerDir = Directory.Exists(exactVerDir)
-                ? exactVerDir
-                : Directory.EnumerateDirectories(targetFwRoot)
-                    .OrderByDescending(d => Path.GetFileName(d), StringComparer.OrdinalIgnoreCase)
-                    .FirstOrDefault();
-
+            var selectedVerDir = ResolveSharedFrameworkVersionDirectory(sharedRoot.FullName, frameworkName, runtimeVerName);
             if (string.IsNullOrWhiteSpace(selectedVerDir) || !Directory.Exists(selectedVerDir))
             {
                 return refs;
@@ -198,6 +286,9 @@ internal static class AdHocPackageCompilationFactory
 
         return refs;
     }
+
+    [GeneratedRegex("^[A-Za-z0-9_.-]+$", RegexOptions.CultureInvariant)]
+    private static partial Regex SharedFrameworkNameRegex();
 
     private static PortableExecutableReference? TryLoadInMemoryReference(string dllPath)
     {

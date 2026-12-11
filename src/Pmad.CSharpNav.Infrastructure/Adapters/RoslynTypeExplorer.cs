@@ -432,7 +432,7 @@ public sealed class RoslynTypeExplorer : ITypeExplorer
                         score = 30;
                     }
 
-                    if (score <= bestScore)
+                    if (score < 0 || score + 100 <= bestScore)
                     {
                         continue;
                     }
@@ -813,6 +813,11 @@ public sealed class RoslynTypeExplorer : ITypeExplorer
 
         foreach (var member in allMembers)
         {
+            if (member is INamedTypeSymbol || IsPropertyOrEventAccessor(member))
+            {
+                continue;
+            }
+
             if (member.IsImplicitlyDeclared && member is not IMethodSymbol { MethodKind: MethodKind.Constructor })
             {
                 continue;
@@ -977,26 +982,110 @@ public sealed class RoslynTypeExplorer : ITypeExplorer
 
     private static readonly char[] SummarySplitChars = ['\r', '\n', '\t', ' '];
 
+    private static readonly SymbolDisplayFormat s_memberDedupeFormat = new(
+        typeQualificationStyle: SymbolDisplayTypeQualificationStyle.NameAndContainingTypesAndNamespaces,
+        genericsOptions: SymbolDisplayGenericsOptions.IncludeTypeParameters,
+        memberOptions: SymbolDisplayMemberOptions.IncludeParameters | SymbolDisplayMemberOptions.IncludeExplicitInterface,
+        parameterOptions: SymbolDisplayParameterOptions.IncludeType | SymbolDisplayParameterOptions.IncludeParamsRefOut,
+        miscellaneousOptions: SymbolDisplayMiscellaneousOptions.UseSpecialTypes);
+
+    internal static bool IsPropertyOrEventAccessor(ISymbol symbol) =>
+        symbol is IMethodSymbol
+        {
+            AssociatedSymbol: IPropertySymbol or IEventSymbol
+        } or IMethodSymbol
+        {
+            MethodKind: MethodKind.PropertyGet
+                or MethodKind.PropertySet
+                or MethodKind.EventAdd
+                or MethodKind.EventRemove
+                or MethodKind.EventRaise
+        };
+
     private static List<ISymbol> GetAllMembersRecursive(INamedTypeSymbol type)
     {
         var memberList = new List<ISymbol>();
-        var seen = new HashSet<string>();
+        var seen = new HashSet<string>(StringComparer.Ordinal);
+        var overridden = new HashSet<ISymbol>(SymbolEqualityComparer.Default);
 
-        INamedTypeSymbol? current = type;
-        while (current != null)
+        void CollectFromType(INamedTypeSymbol current, bool includeConstructors)
         {
             foreach (var m in current.GetMembers())
             {
-                var sig = m.ToDisplayString();
+                if (m is INamedTypeSymbol || IsPropertyOrEventAccessor(m))
+                {
+                    continue;
+                }
+
+                if (m is IMethodSymbol { MethodKind: MethodKind.Constructor or MethodKind.StaticConstructor } &&
+                    !includeConstructors)
+                {
+                    continue;
+                }
+
+                if (overridden.Contains(m) || overridden.Contains(m.OriginalDefinition))
+                {
+                    continue;
+                }
+
+                RecordOverriddenChain(m, overridden);
+
+                var sig = m.ToDisplayString(s_memberDedupeFormat);
                 if (seen.Add(sig))
                 {
                     memberList.Add(m);
                 }
             }
-            current = current.BaseType;
+        }
+
+        if (type.TypeKind == TypeKind.Interface)
+        {
+            CollectFromType(type, includeConstructors: false);
+            foreach (var iface in type.AllInterfaces)
+            {
+                CollectFromType(iface, includeConstructors: false);
+            }
+        }
+        else
+        {
+            INamedTypeSymbol? current = type;
+            while (current != null)
+            {
+                var isTargetType = SymbolEqualityComparer.Default.Equals(current, type);
+                CollectFromType(current, includeConstructors: isTargetType);
+                current = current.BaseType;
+            }
         }
 
         return memberList;
+    }
+
+    private static void RecordOverriddenChain(ISymbol member, HashSet<ISymbol> overridden)
+    {
+        switch (member)
+        {
+            case IMethodSymbol method:
+                for (var ov = method.OverriddenMethod; ov != null; ov = ov.OverriddenMethod)
+                {
+                    overridden.Add(ov);
+                    overridden.Add(ov.OriginalDefinition);
+                }
+                break;
+            case IPropertySymbol prop:
+                for (var ov = prop.OverriddenProperty; ov != null; ov = ov.OverriddenProperty)
+                {
+                    overridden.Add(ov);
+                    overridden.Add(ov.OriginalDefinition);
+                }
+                break;
+            case IEventSymbol evt:
+                for (var ov = evt.OverriddenEvent; ov != null; ov = ov.OverriddenEvent)
+                {
+                    overridden.Add(ov);
+                    overridden.Add(ov.OriginalDefinition);
+                }
+                break;
+        }
     }
 
     private static List<string> GetModifiers(ISymbol member)

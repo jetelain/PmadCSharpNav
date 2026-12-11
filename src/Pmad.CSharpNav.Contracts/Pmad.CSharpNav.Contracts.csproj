@@ -7,4 +7,9 @@
     <IsPackable>false</IsPackable>
   </PropertyGroup>
 
+  <ItemGroup>
+    <InternalsVisibleTo Include="Pmad.CSharpNav.Infrastructure.Tests" />
+    <InternalsVisibleTo Include="Pmad.CSharpNav.IntegrationTests" />
+  </ItemGroup>
+
 </Project>

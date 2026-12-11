@@ -137,6 +137,8 @@ internal static partial class WorkspaceProjectInspector
                 props["SolutionDir"] = solutionDirProp;
             }
 
+            var baseProps = new Dictionary<string, string>(props, StringComparer.OrdinalIgnoreCase);
+
             var anchors = new OutputPathAnchors();
             var emptyLocalCentral = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
             var emptyProjPkgs = new Dictionary<string, (string? Version, string? VersionOverride, string SourceFile)>(StringComparer.OrdinalIgnoreCase);
@@ -191,7 +193,8 @@ internal static partial class WorkspaceProjectInspector
 
             var projectTfms = CollectEffectiveTfms(props, seenTfms, tfms);
 
-            // 2. Pass 2: evaluate items per effective TargetFramework so TFM-conditioned items see TargetFramework
+            // 2. Pass 2: for multi-targeted projects, re-evaluate properties, imports, and items per TargetFramework
+            //    so TFM-conditioned <PropertyGroup>s / <Import>s cannot overwrite or leak across TFMs.
             var multiTargetPass = projectTfms.Count > 0 && !props.ContainsKey("TargetFramework");
             IReadOnlyList<string?> evalTfms = multiTargetPass ? projectTfms : new string?[] { null };
             var projectSeenPackages = new HashSet<(string PackageId, string? Version, string SourceFile)>(
@@ -199,40 +202,106 @@ internal static partial class WorkspaceProjectInspector
 
             foreach (var tfm in evalTfms)
             {
-                var evalProps = multiTargetPass
-                    ? new Dictionary<string, string>(props, StringComparer.OrdinalIgnoreCase) { ["TargetFramework"] = tfm! }
-                    : props;
-                var evalDeclaredTfms = multiTargetPass
-                    ? new HashSet<string>(StringComparer.OrdinalIgnoreCase) { tfm! }
-                    : declaredTfms;
+                Dictionary<string, string> evalProps;
+                HashSet<string> evalDeclaredTfms;
+                List<string> evalBuildPropsChain;
+                List<string> evalPackagesPropsChain;
+                bool evalCpmEnabled;
+
+                if (multiTargetPass)
+                {
+                    evalProps = new Dictionary<string, string>(baseProps, StringComparer.OrdinalIgnoreCase)
+                    {
+                        ["TargetFramework"] = tfm!
+                    };
+                    evalDeclaredTfms = new HashSet<string>(StringComparer.OrdinalIgnoreCase) { tfm! };
+
+                    var rawBuildChain = FindPropsChain(projDir, "Directory.Build.props", xmlCache, dirFileCache, evalProps);
+                    evalBuildPropsChain = new List<string>(rawBuildChain.Count);
+                    var visitedEvalBuildProps = new HashSet<string>(s_pathComparer);
+                    foreach (var propsFile in rawBuildChain)
+                    {
+                        if (IsPropFalse(evalProps, "ImportDirectoryBuildProps"))
+                        {
+                            break;
+                        }
+
+                        evalBuildPropsChain.Add(propsFile);
+                        ParseMsBuildFile(
+                            propsFile, evalProps, emptyLocalCentral, emptyProjPkgs, emptyGlobalPkgs, evalDeclaredTfms,
+                            visitedEvalBuildProps, xmlCache, dirFileCache, anchors: null, MsBuildParseMode.PropertiesAndImportsOnly,
+                            lockTargetFramework: true);
+                    }
+
+                    var visitedEvalProjProps = new HashSet<string>(s_pathComparer);
+                    ParseMsBuildFile(
+                        projFile, evalProps, emptyLocalCentral, emptyProjPkgs, emptyGlobalPkgs, evalDeclaredTfms,
+                        visitedEvalProjProps, xmlCache, dirFileCache, anchors: null, MsBuildParseMode.PropertiesAndImportsOnly,
+                        lockTargetFramework: true);
+
+                    var evalExplicitOptOut = IsPropFalse(evalProps, "ManagePackageVersionsCentrally");
+
+                    evalPackagesPropsChain = new List<string>();
+                    if (!IsPropFalse(evalProps, "ImportDirectoryPackagesProps"))
+                    {
+                        var rawPkgChain = FindPropsChain(projDir, "Directory.Packages.props", xmlCache, dirFileCache, evalProps);
+                        var visitedEvalPkgProps = new HashSet<string>(s_pathComparer);
+                        foreach (var propsFile in rawPkgChain)
+                        {
+                            if (IsPropFalse(evalProps, "ImportDirectoryPackagesProps"))
+                            {
+                                break;
+                            }
+
+                            evalPackagesPropsChain.Add(propsFile);
+                            ParseMsBuildFile(
+                                propsFile, evalProps, emptyLocalCentral, emptyProjPkgs, emptyGlobalPkgs, evalDeclaredTfms,
+                                visitedEvalPkgProps, xmlCache, dirFileCache, anchors: null, MsBuildParseMode.PropertiesAndImportsOnly,
+                                lockTargetFramework: true);
+                        }
+                    }
+
+                    evalCpmEnabled = !evalExplicitOptOut && IsPropTrue(evalProps, "ManagePackageVersionsCentrally");
+                }
+                else
+                {
+                    evalProps = props;
+                    evalDeclaredTfms = declaredTfms;
+                    evalBuildPropsChain = activeBuildPropsChain;
+                    evalPackagesPropsChain = activePackagesPropsChain;
+                    evalCpmEnabled = cpmEnabled;
+                }
 
                 var localCentralVersions = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
                 var projectPackages = new Dictionary<string, (string? Version, string? VersionOverride, string SourceFile)>(StringComparer.OrdinalIgnoreCase);
                 var globalPackages = new Dictionary<string, (string? Version, string SourceFile)>(StringComparer.OrdinalIgnoreCase);
 
                 var visitedBuildItems = new HashSet<string>(s_pathComparer);
-                foreach (var propsFile in activeBuildPropsChain)
+                foreach (var propsFile in evalBuildPropsChain)
                 {
                     ParseMsBuildFile(
                         propsFile, evalProps, localCentralVersions, projectPackages, globalPackages, evalDeclaredTfms,
-                        visitedBuildItems, xmlCache, dirFileCache, anchors: null, MsBuildParseMode.ItemsOnly);
+                        visitedBuildItems, xmlCache, dirFileCache, anchors: null, MsBuildParseMode.ItemsOnly,
+                        lockTargetFramework: multiTargetPass);
                 }
 
                 var visitedPkgItems = new HashSet<string>(s_pathComparer);
-                foreach (var propsFile in activePackagesPropsChain)
+                foreach (var propsFile in evalPackagesPropsChain)
                 {
                     ParseMsBuildFile(
                         propsFile, evalProps, localCentralVersions, projectPackages, globalPackages, evalDeclaredTfms,
-                        visitedPkgItems, xmlCache, dirFileCache, anchors: null, MsBuildParseMode.ItemsOnly);
+                        visitedPkgItems, xmlCache, dirFileCache, anchors: null, MsBuildParseMode.ItemsOnly,
+                        lockTargetFramework: multiTargetPass);
                 }
 
                 var visitedProjItems = new HashSet<string>(s_pathComparer);
                 ParseMsBuildFile(
                     projFile, evalProps, localCentralVersions, projectPackages, globalPackages, evalDeclaredTfms,
-                    visitedProjItems, xmlCache, dirFileCache, anchors: null, MsBuildParseMode.ItemsOnly);
+                    visitedProjItems, xmlCache, dirFileCache, anchors: null, MsBuildParseMode.ItemsOnly,
+                    lockTargetFramework: multiTargetPass);
 
                 ApplyResolvedPackages(
-                    cpmEnabled, evalProps, localCentralVersions, projectPackages, globalPackages,
+                    evalCpmEnabled, evalProps, localCentralVersions, projectPackages, globalPackages,
                     centralVersions, packageRefs, projectSeenPackages);
             }
 
@@ -276,6 +345,8 @@ internal static partial class WorkspaceProjectInspector
             var declaredTfms = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
             var visitedBuild = new HashSet<string>(s_pathComparer);
             var visitedPkg = new HashSet<string>(s_pathComparer);
+            var baseProps = new Dictionary<string, string>(props, StringComparer.OrdinalIgnoreCase);
+
             var anchors = new OutputPathAnchors();
 
             foreach (var file in FindPropsChain(workspaceDirectory, "Directory.Build.props", xmlCache, dirFileCache, props))
@@ -955,7 +1026,8 @@ internal static partial class WorkspaceProjectInspector
         Dictionary<string, string[]?> dirFileCache,
         OutputPathAnchors? anchors,
         MsBuildParseMode mode,
-        int depth = 0)
+        int depth = 0,
+        bool lockTargetFramework = false)
     {
         if (depth >= MaxImportDepth)
         {
@@ -1029,7 +1101,7 @@ internal static partial class WorkspaceProjectInspector
                 {
                     ParseMsBuildFile(
                         resolvedImport, props, centralVersions, projectPackages, globalPackages, declaredTfms,
-                        visitedFiles, xmlCache, dirFileCache, anchors, mode, depth + 1);
+                        visitedFiles, xmlCache, dirFileCache, anchors, mode, depth + 1, lockTargetFramework);
                     RestoreThisFileProps();
                 }
             }
@@ -1118,22 +1190,32 @@ internal static partial class WorkspaceProjectInspector
 
                             if (string.Equals(name, "TargetFramework", StringComparison.OrdinalIgnoreCase))
                             {
-                                props.Remove("TargetFrameworks");
-                                declaredTfms.Clear();
-                                if (!expanded.Contains("$(", StringComparison.Ordinal))
+                                if (!lockTargetFramework)
                                 {
-                                    declaredTfms.Add(expanded);
+                                    props.Remove("TargetFrameworks");
+                                    declaredTfms.Clear();
+                                    if (!expanded.Contains("$(", StringComparison.Ordinal))
+                                    {
+                                        declaredTfms.Add(expanded);
+                                    }
+                                }
+                                else if (props.TryGetValue("TargetFramework", out var pinnedTfm))
+                                {
+                                    props["TargetFramework"] = pinnedTfm;
                                 }
                             }
                             else if (string.Equals(name, "TargetFrameworks", StringComparison.OrdinalIgnoreCase))
                             {
-                                props.Remove("TargetFramework");
-                                declaredTfms.Clear();
-                                foreach (var part in expanded.Split(';', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries))
+                                if (!lockTargetFramework)
                                 {
-                                    if (!part.Contains("$(", StringComparison.Ordinal))
+                                    props.Remove("TargetFramework");
+                                    declaredTfms.Clear();
+                                    foreach (var part in expanded.Split(';', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries))
                                     {
-                                        declaredTfms.Add(part);
+                                        if (!part.Contains("$(", StringComparison.Ordinal))
+                                        {
+                                            declaredTfms.Add(part);
+                                        }
                                     }
                                 }
                             }
@@ -1374,7 +1456,13 @@ internal static partial class WorkspaceProjectInspector
         return expanded.Split(';', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
     }
 
-    private static bool EvaluateMsBuildCondition(
+    internal static bool EvaluateMsBuildCondition(
+        string? condition,
+        Dictionary<string, string> props,
+        HashSet<string>? declaredTfms = null) =>
+        EvaluateMsBuildConditionTriState(condition, props, declaredTfms) ?? true;
+
+    private static bool? EvaluateMsBuildConditionTriState(
         string? condition,
         Dictionary<string, string> props,
         HashSet<string>? declaredTfms = null)
@@ -1397,18 +1485,45 @@ internal static partial class WorkspaceProjectInspector
         var orParts = SplitLogicalOperator(trimmed, "or");
         if (orParts.Count > 1)
         {
-            return orParts.Any(p => EvaluateMsBuildCondition(p, props, declaredTfms));
+            var allFalse = true;
+            foreach (var part in orParts)
+            {
+                var partResult = EvaluateMsBuildConditionTriState(part, props, declaredTfms);
+                if (partResult == true)
+                {
+                    return true;
+                }
+                if (partResult == null)
+                {
+                    allFalse = false;
+                }
+            }
+            return allFalse ? false : null;
         }
 
         var andParts = SplitLogicalOperator(trimmed, "and");
         if (andParts.Count > 1)
         {
-            return andParts.All(p => EvaluateMsBuildCondition(p, props, declaredTfms));
+            var allTrue = true;
+            foreach (var part in andParts)
+            {
+                var partResult = EvaluateMsBuildConditionTriState(part, props, declaredTfms);
+                if (partResult == false)
+                {
+                    return false;
+                }
+                if (partResult == null)
+                {
+                    allTrue = false;
+                }
+            }
+            return allTrue ? true : null;
         }
 
         if (trimmed.StartsWith('!'))
         {
-            return !EvaluateMsBuildCondition(trimmed[1..], props, declaredTfms);
+            var inner = EvaluateMsBuildConditionTriState(trimmed[1..], props, declaredTfms);
+            return inner.HasValue ? !inner.Value : null;
         }
 
         // Fallback for multi-targeted scenarios when $(TargetFramework) is evaluated before inner-build split
@@ -1438,11 +1553,14 @@ internal static partial class WorkspaceProjectInspector
         }
 
         var expanded = StripOuterParens(ExpandPropertiesRemovingUnset(trimmed, props).Trim());
-        if (string.Equals(expanded, "false", StringComparison.OrdinalIgnoreCase))
+        var unquoted = expanded.Length >= 2 && expanded[0] == '\'' && expanded[^1] == '\''
+            ? expanded[1..^1].Trim()
+            : expanded;
+        if (string.Equals(unquoted, "false", StringComparison.OrdinalIgnoreCase))
         {
             return false;
         }
-        if (string.Equals(expanded, "true", StringComparison.OrdinalIgnoreCase))
+        if (string.Equals(unquoted, "true", StringComparison.OrdinalIgnoreCase))
         {
             return true;
         }
@@ -1457,7 +1575,9 @@ internal static partial class WorkspaceProjectInspector
             return op == "==" ? eq : !eq;
         }
 
-        return true;
+        // Unknown / unsupported MSBuild function (e.g. Exists(...), IsTargetFrameworkCompatible(...)):
+        // keep tri-state unknown so '!' does not invert an optimistic default into false.
+        return null;
     }
 
     private static string ExpandPropertiesRemovingUnset(string input, Dictionary<string, string> props)

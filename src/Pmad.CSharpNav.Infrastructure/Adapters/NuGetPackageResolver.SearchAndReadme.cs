@@ -1,4 +1,7 @@
 using System.Net;
+using System.Net.Http.Headers;
+using System.Net.Security;
+using System.Net.Sockets;
 using System.Text;
 using System.Text.Json;
 using NuGet.Common;
@@ -387,7 +390,7 @@ public sealed partial class NuGetPackageResolver
                     continue;
                 }
 
-                using var response = await SendReadmeGetAsync(repo, readmeUrl, ct);
+                using var response = await SendReadmeGetAsync(repo.PackageSource, readmeUrl, ct);
                 if (response.StatusCode == HttpStatusCode.OK)
                 {
                     var mediaType = response.Content.Headers.ContentType?.MediaType;
@@ -584,7 +587,7 @@ public sealed partial class NuGetPackageResolver
         string.Equals(sourceUri.Host, targetUri.Host, StringComparison.OrdinalIgnoreCase) &&
         sourceUri.Port == targetUri.Port;
 
-    private static bool IsPublicRoutableIp(IPAddress ip)
+    internal static bool IsPublicRoutableIp(IPAddress ip)
     {
         if (ip.IsIPv4MappedToIPv6)
         {
@@ -593,7 +596,9 @@ public sealed partial class NuGetPackageResolver
 
         if (IPAddress.IsLoopback(ip) ||
             ip.Equals(IPAddress.Any) ||
-            ip.Equals(IPAddress.IPv6Any))
+            ip.Equals(IPAddress.IPv6Any) ||
+            ip.Equals(IPAddress.None) ||
+            ip.Equals(IPAddress.IPv6None))
         {
             return false;
         }
@@ -601,13 +606,19 @@ public sealed partial class NuGetPackageResolver
         var bytes = ip.GetAddressBytes();
         if (bytes.Length == 4)
         {
-            if (bytes[0] == 10 ||
+            if (bytes[0] == 0 ||
+                bytes[0] == 10 ||
+                (bytes[0] == 100 && bytes[1] >= 64 && bytes[1] <= 127) ||
                 bytes[0] == 127 ||
-                bytes[0] == 0 ||
                 (bytes[0] == 169 && bytes[1] == 254) ||
                 (bytes[0] == 172 && bytes[1] >= 16 && bytes[1] <= 31) ||
+                (bytes[0] == 192 && bytes[1] == 0 && bytes[2] == 0) ||
+                (bytes[0] == 192 && bytes[1] == 0 && bytes[2] == 2) ||
                 (bytes[0] == 192 && bytes[1] == 168) ||
-                (bytes[0] == 100 && bytes[1] >= 64 && bytes[1] <= 127))
+                (bytes[0] == 198 && bytes[1] is 18 or 19) ||
+                (bytes[0] == 198 && bytes[1] == 51 && bytes[2] == 100) ||
+                (bytes[0] == 203 && bytes[1] == 0 && bytes[2] == 113) ||
+                bytes[0] >= 224)
             {
                 return false;
             }
@@ -616,8 +627,15 @@ public sealed partial class NuGetPackageResolver
 
         if (bytes.Length == 16)
         {
-            if (ip.IsIPv6LinkLocal || ip.IsIPv6SiteLocal || ip.IsIPv6Multicast ||
-                (bytes[0] & 0xFE) == 0xFC) // fc00::/7 ULA
+            if (ip.IsIPv6LinkLocal ||
+                ip.IsIPv6SiteLocal ||
+                ip.IsIPv6Multicast ||
+                (bytes[0] & 0xFE) == 0xFC || // fc00::/7 ULA
+                (bytes[0] == 0x00 && bytes[1] == 0x64 && bytes[2] == 0xFF && bytes[3] == 0x9B &&
+                 bytes[4] == 0x00 && bytes[5] == 0x00 && bytes[6] == 0x00 && bytes[7] == 0x00 &&
+                 bytes[8] == 0x00 && bytes[9] == 0x00 && bytes[10] == 0x00 && bytes[11] == 0x00) || // 64:ff9b::/96 NAT64
+                (bytes[0] == 0x00 && bytes[1] == 0x64 && bytes[2] == 0xFF && bytes[3] == 0x9B &&
+                 bytes[4] == 0x00 && bytes[5] == 0x01)) // 64:ff9b:1::/48 local-use NAT64
             {
                 return false;
             }
@@ -626,31 +644,68 @@ public sealed partial class NuGetPackageResolver
         return true;
     }
 
+    internal static IPAddress[] ValidateResolvedAddresses(string host, IPAddress[] addresses)
+    {
+        if (addresses.Length == 0)
+        {
+            throw new HttpRequestException($"DNS resolution returned no addresses for '{host}'.");
+        }
+
+        foreach (var addr in addresses)
+        {
+            if (!IsPublicRoutableIp(addr))
+            {
+                throw new HttpRequestException($"Blocked non-public IP address '{addr}' resolved for '{host}'.");
+            }
+        }
+
+        return addresses;
+    }
+
+    private static async ValueTask<Stream> SafePublicConnectAsync(SocketsHttpConnectionContext context, CancellationToken ct)
+    {
+        var host = context.DnsEndPoint.Host;
+        var addresses = IPAddress.TryParse(host, out var literalIp)
+            ? ValidateResolvedAddresses(host, [literalIp])
+            : ValidateResolvedAddresses(host, await Dns.GetHostAddressesAsync(host, ct).ConfigureAwait(false));
+
+        Exception? lastException = null;
+        foreach (var ip in addresses)
+        {
+            var socket = new Socket(ip.AddressFamily, SocketType.Stream, ProtocolType.Tcp)
+            {
+                NoDelay = true
+            };
+            try
+            {
+                await socket.ConnectAsync(new IPEndPoint(ip, context.DnsEndPoint.Port), ct).ConfigureAwait(false);
+                return new NetworkStream(socket, ownsSocket: true);
+            }
+            catch (OperationCanceledException) when (ct.IsCancellationRequested)
+            {
+                socket.Dispose();
+                throw;
+            }
+            catch (Exception ex)
+            {
+                socket.Dispose();
+                lastException = ex;
+            }
+        }
+
+        throw new HttpRequestException($"Failed to connect to '{host}:{context.DnsEndPoint.Port}'.", lastException);
+    }
+
     private static async Task<HttpResponseMessage> SendReadmeGetAsync(
-        SourceRepository repo,
+        PackageSource packageSource,
         string readmeUrl,
         CancellationToken ct)
     {
-        HttpHandlerResource? handlerResource = null;
-        try
-        {
-            handlerResource = await repo.GetResourceAsync<HttpHandlerResource>(ct);
-        }
-        catch (OperationCanceledException) when (ct.IsCancellationRequested)
-        {
-            throw;
-        }
-        catch
-        {
-            // Fall back to shared HttpClient if handler resource lookup fails
-        }
-
-        var sourceUri = repo.PackageSource.SourceUri;
-        var currentUrl = readmeUrl;
+        var sourceUri = packageSource.SourceUri;
         for (int attempt = 0; attempt < 2; attempt++)
         {
             var response = await SendSingleReadmeRequestWithSafeRedirectsAsync(
-                handlerResource, sourceUri, currentUrl, ct);
+                packageSource, sourceUri, readmeUrl, ct);
 
             if ((response.StatusCode == HttpStatusCode.TooManyRequests ||
                  response.StatusCode == HttpStatusCode.ServiceUnavailable) &&
@@ -668,7 +723,7 @@ public sealed partial class NuGetPackageResolver
     }
 
     private static async Task<HttpResponseMessage> SendSingleReadmeRequestWithSafeRedirectsAsync(
-        HttpHandlerResource? handlerResource,
+        PackageSource packageSource,
         Uri? sourceUri,
         string initialUrl,
         CancellationToken ct)
@@ -682,25 +737,47 @@ public sealed partial class NuGetPackageResolver
             }
 
             HttpResponseMessage response;
-            if (handlerResource?.MessageHandler != null && IsExactSameOrigin(sourceUri, currentUri))
+            if (IsExactSameOrigin(sourceUri, currentUri))
             {
-                using var repoClient = new HttpClient(handlerResource.MessageHandler, disposeHandler: false)
+                using var sameOriginHandler = new SocketsHttpHandler
+                {
+                    AllowAutoRedirect = false,
+                    UseProxy = true
+                };
+                if (packageSource.DisableTLSCertificateValidation)
+                {
+#pragma warning disable CA5359 // Explicitly opted in by user's nuget.config PackageSource.DisableTLSCertificateValidation setting
+                    sameOriginHandler.SslOptions = new SslClientAuthenticationOptions
+                    {
+                        RemoteCertificateValidationCallback = static (_, _, _, _) => true
+                    };
+#pragma warning restore CA5359
+                }
+
+                using var repoClient = new HttpClient(sameOriginHandler, disposeHandler: false)
                 {
                     Timeout = TimeSpan.FromSeconds(15)
                 };
-                response = await repoClient.GetAsync(currentUri, HttpCompletionOption.ResponseHeadersRead, ct);
+                using var req = new HttpRequestMessage(HttpMethod.Get, currentUri);
+                TryAttachBasicCredentials(req, packageSource.Credentials);
+                response = await repoClient.SendAsync(req, HttpCompletionOption.ResponseHeadersRead, ct);
             }
             else
             {
                 response = await s_httpClient.GetAsync(currentUri, HttpCompletionOption.ResponseHeadersRead, ct);
             }
 
-            if ((int)response.StatusCode is >= 300 and <= 399 && response.Headers.Location != null && redirectHop < MaxReadmeRedirects)
+            if ((int)response.StatusCode is >= 300 and <= 399 && response.Headers.Location != null)
             {
                 var nextUri = response.Headers.Location.IsAbsoluteUri
                     ? response.Headers.Location
                     : new Uri(currentUri, response.Headers.Location);
                 response.Dispose();
+
+                if (redirectHop == MaxReadmeRedirects)
+                {
+                    throw new HttpRequestException("Exceeded maximum README redirects.");
+                }
 
                 if (currentUri.Scheme.Equals("https", StringComparison.OrdinalIgnoreCase) &&
                     !nextUri.Scheme.Equals("https", StringComparison.OrdinalIgnoreCase))
@@ -716,6 +793,30 @@ public sealed partial class NuGetPackageResolver
         }
 
         throw new HttpRequestException("Exceeded maximum README redirects.");
+    }
+
+    private static void TryAttachBasicCredentials(HttpRequestMessage request, PackageSourceCredential? credentials)
+    {
+        if (credentials == null || string.IsNullOrEmpty(credentials.Username))
+        {
+            return;
+        }
+
+        try
+        {
+            var password = credentials.IsPasswordClearText ? credentials.PasswordText : credentials.Password;
+            if (string.IsNullOrEmpty(password))
+            {
+                return;
+            }
+
+            var token = Convert.ToBase64String(Encoding.UTF8.GetBytes($"{credentials.Username}:{password}"));
+            request.Headers.Authorization = new AuthenticationHeaderValue("Basic", token);
+        }
+        catch
+        {
+            // Ignore undecryptable credentials on unsupported platforms
+        }
     }
 
     private static async Task<string> ReadBoundedStringAsync(HttpContent content, int maxBytes, CancellationToken ct)

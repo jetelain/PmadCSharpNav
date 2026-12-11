@@ -423,7 +423,13 @@ public sealed class RoslynSolutionWorkspace : ISolutionWorkspace, IDisposable
             CacheStatus: cacheStatus,
             SnapshotVersion: version,
             StartedAt: _startedAt,
-            State: _state == "unhealthy" ? "unhealthy" : (snapshot == null ? "loading" : (snapshot.IsStale ? "reloading" : "ready")),
+            State: _state switch
+            {
+                "unhealthy" => "unhealthy",
+                "reloading" => "reloading",
+                "starting" or "loading" => snapshot == null ? "loading" : _state,
+                _ => snapshot == null ? "loading" : "ready"
+            },
             IsRestored: isRestored,
             UnrestoredProjectCount: unrestoredCount,
             UnrestoredProjects: unrestoredProjects,

@@ -1061,8 +1061,9 @@ public sealed partial class NuGetPackageResolver
             }
 
             return selected.FrameworkReferences
-                .Select(fr => fr.Name)
-                .Where(n => !string.IsNullOrWhiteSpace(n))
+                .Select(fr => fr.Name?.Trim())
+                .Where(n => !string.IsNullOrWhiteSpace(n) && IsValidPackageId(n))
+                .Cast<string>()
                 .Distinct(StringComparer.OrdinalIgnoreCase)
                 .ToList();
         }

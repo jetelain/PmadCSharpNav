@@ -38,32 +38,33 @@ public static class NavDiscovery
         return Convert.ToHexString(bytes)[..16].ToLowerInvariant();
     }
 
-    private static string GetBaseDataDirectory()
-    {
-        if (OperatingSystem.IsWindows())
-        {
-            var localAppData = Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData);
-            if (!string.IsNullOrWhiteSpace(localAppData))
-            {
-                return Path.Combine(localAppData, "PmadCSharpNav");
-            }
+    internal static string? GetBaseDataDirectory() =>
+        GetBaseDataDirectory(
+            OperatingSystem.IsWindows(),
+            Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
+            Environment.GetEnvironmentVariable("XDG_STATE_HOME"),
+            Environment.GetFolderPath(Environment.SpecialFolder.UserProfile));
 
-            return Path.Combine(Path.GetTempPath(), "PmadCSharpNav");
+    internal static string? GetBaseDataDirectory(bool isWindows, string? localAppData, string? xdgStateHome, string? userProfile)
+    {
+        if (isWindows)
+        {
+            return !string.IsNullOrWhiteSpace(localAppData)
+                ? Path.Combine(localAppData, "PmadCSharpNav")
+                : null;
         }
 
-        var xdgStateHome = Environment.GetEnvironmentVariable("XDG_STATE_HOME");
         if (TryNormalizeRootedPath(xdgStateHome, out var normalizedStateHome))
         {
             return Path.Combine(normalizedStateHome, "PmadCSharpNav");
         }
 
-        var home = Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
-        if (!string.IsNullOrWhiteSpace(home))
+        if (!string.IsNullOrWhiteSpace(userProfile))
         {
-            return Path.Combine(home, ".local", "state", "PmadCSharpNav");
+            return Path.Combine(userProfile, ".local", "state", "PmadCSharpNav");
         }
 
-        return Path.Combine(Path.GetTempPath(), $"PmadCSharpNav-{SanitizeUserName(Environment.UserName)}");
+        return null;
     }
 
     private static bool TryNormalizeRootedPath(string? rawPath, out string fullPath)
@@ -91,16 +92,16 @@ public static class NavDiscovery
         }
     }
 
-    private static string EnsureWritableDirectory(string preferredDir, string fallbackSubfolder, bool restrictUnixPermissions = false)
+    private static string EnsureWritableDirectory(string? preferredDir, string fallbackSubfolder, bool restrictUnixPermissions = false)
     {
-        var cacheKey = (preferredDir, fallbackSubfolder);
+        var cacheKey = (preferredDir ?? string.Empty, fallbackSubfolder);
         if (s_writableDirectoryCache.TryGetValue(cacheKey, out var cachedDir) && Directory.Exists(cachedDir))
         {
             return cachedDir;
         }
 
         string resolved;
-        if (TryProbeWritableDirectory(preferredDir))
+        if (!string.IsNullOrWhiteSpace(preferredDir) && TryProbeWritableDirectory(preferredDir))
         {
             if (restrictUnixPermissions)
             {
@@ -288,17 +289,19 @@ public static class NavDiscovery
 
     public static string GetServersDirectory()
     {
-        var serversDir = Path.Combine(GetBaseDataDirectory(), "servers");
+        var baseDir = GetBaseDataDirectory();
+        var serversDir = baseDir != null ? Path.Combine(baseDir, "servers") : null;
         return EnsureWritableDirectory(serversDir, "servers", restrictUnixPermissions: true);
     }
 
     public static string GetLogsDirectory()
     {
-        var logsDir = Path.Combine(GetBaseDataDirectory(), "logs");
+        var baseDir = GetBaseDataDirectory();
+        var logsDir = baseDir != null ? Path.Combine(baseDir, "logs") : null;
         return EnsureWritableDirectory(logsDir, "logs", restrictUnixPermissions: true);
     }
 
-    public static string GetPackagesDirectoryPath()
+    private static string? GetPreferredPackagesDirectoryPath()
     {
         var envOverride = Environment.GetEnvironmentVariable("CSNAV_PACKAGES_DIR");
         if (!string.IsNullOrWhiteSpace(envOverride))
@@ -313,12 +316,36 @@ public static class NavDiscovery
             }
         }
 
-        return Path.Combine(GetBaseDataDirectory(), "packages");
+        var baseDir = GetBaseDataDirectory();
+        return baseDir != null ? Path.Combine(baseDir, "packages") : null;
+    }
+
+    public static string GetPackagesDirectoryPath()
+    {
+        var preferred = GetPreferredPackagesDirectoryPath();
+        if (preferred != null)
+        {
+            return preferred;
+        }
+
+        if (!OperatingSystem.IsWindows())
+        {
+            var xdgRuntimeDir = Environment.GetEnvironmentVariable("XDG_RUNTIME_DIR");
+            if (TryNormalizeRootedPath(xdgRuntimeDir, out var normalizedRuntimeDir))
+            {
+                return Path.Combine(normalizedRuntimeDir, "PmadCSharpNav", "packages");
+            }
+        }
+
+        var rootName = OperatingSystem.IsWindows()
+            ? "PmadCSharpNav"
+            : $"PmadCSharpNav-{SanitizeUserName(Environment.UserName)}";
+        return Path.Combine(Path.GetTempPath(), rootName, "packages");
     }
 
     public static string GetPackagesDirectory()
     {
-        return EnsureWritableDirectory(GetPackagesDirectoryPath(), "packages");
+        return EnsureWritableDirectory(GetPreferredPackagesDirectoryPath(), "packages");
     }
 
     public static IReadOnlyList<string> GetCandidatePackagesDirectories()

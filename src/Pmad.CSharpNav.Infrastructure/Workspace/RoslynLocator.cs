@@ -61,10 +61,11 @@ public static class RoslynLocator
                 if (instances.Length > 0)
                 {
                     var preferredMajor = Environment.Version.Major;
-                    var target = instances
-                        .OrderByDescending(i => GetMajorPriority(i.Version.Major, preferredMajor))
-                        .ThenByDescending(i => i.Version)
-                        .First();
+                    var target = OrderVisualStudioInstances(
+                        instances,
+                        static i => i.Version,
+                        static i => i.MSBuildPath,
+                        preferredMajor).First();
                     MSBuildLocator.RegisterInstance(target);
                     _resolvedSdkPath = target.MSBuildPath;
                     registeredNow = true;
@@ -223,6 +224,29 @@ public static class RoslynLocator
         }
 
         return null;
+    }
+
+    internal static IEnumerable<T> OrderVisualStudioInstances<T>(
+        IEnumerable<T> instances,
+        Func<T, Version> getVersion,
+        Func<T, string> getMsBuildPath,
+        int preferredMajor)
+    {
+        return instances
+            .Select(i =>
+            {
+                var version = getVersion(i);
+                var msbuildPath = getMsBuildPath(i);
+                var trimmed = msbuildPath.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
+                var dirName = Path.GetFileName(trimmed);
+                var parsed = ParseSdkVersion(dirName);
+                return (Instance: i, Version: version, Parsed: parsed);
+            })
+            .OrderByDescending(x => GetMajorPriority(x.Version.Major, preferredMajor))
+            .ThenByDescending(x => x.Version)
+            .ThenByDescending(x => x.Parsed.HasValue ? (x.Parsed.Value.IsStable ? 1 : 0) : 1)
+            .ThenByDescending(x => x.Parsed?.Prerelease, PrereleaseVersionComparer.Instance)
+            .Select(x => x.Instance);
     }
 
     internal static IEnumerable<string> OrderSdkVersionDirectories(IEnumerable<string> directories, int preferredMajor)

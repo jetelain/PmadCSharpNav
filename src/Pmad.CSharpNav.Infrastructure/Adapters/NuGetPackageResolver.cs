@@ -36,7 +36,8 @@ public sealed partial class NuGetPackageResolver : INuGetPackageResolver
     private static readonly HttpClient s_httpClient = new(new SocketsHttpHandler
     {
         PooledConnectionLifetime = TimeSpan.FromMinutes(2),
-        AllowAutoRedirect = false
+        AllowAutoRedirect = false,
+        ConnectCallback = SafePublicConnectAsync
     })
     {
         Timeout = TimeSpan.FromSeconds(15)

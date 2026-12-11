@@ -349,7 +349,7 @@ public sealed class RoslynApiSearchEngine : IApiSearchEngine
 
         var hashBytes = System.Security.Cryptography.SHA256.HashData(System.Text.Encoding.UTF8.GetBytes(cacheKey));
         var hash = Convert.ToHexString(hashBytes)[..16].ToLowerInvariant();
-        var cacheFile = Path.Combine(_cacheDirectory, $"{SanitizeFileName(asmName)}_v5_{hash}.json");
+        var cacheFile = Path.Combine(_cacheDirectory, $"{SanitizeFileName(asmName)}_v6_{hash}.json");
 
         if (!canCache)
         {
@@ -711,7 +711,8 @@ public sealed class RoslynApiSearchEngine : IApiSearchEngine
         foreach (var member in type.GetMembers())
         {
             if (member.DeclaredAccessibility != Microsoft.CodeAnalysis.Accessibility.Public ||
-                member.IsImplicitlyDeclared)
+                member.IsImplicitlyDeclared ||
+                RoslynTypeExplorer.IsPropertyOrEventAccessor(member))
             {
                 continue;
             }

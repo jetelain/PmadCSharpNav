@@ -44,6 +44,23 @@ public sealed class ILSpyDecompiler : IAssemblyDecompiler
         string? fallbackTypeFromSymbol = null;
         string? fallbackMemberFromSymbol = null;
 
+        if (!string.IsNullOrWhiteSpace(targetMemberName))
+        {
+            var trimmedMember = targetMemberName.Trim();
+            if (trimmedMember.Length > 2 &&
+                trimmedMember[1] == ':' &&
+                char.ToUpperInvariant(trimmedMember[0]) is 'M' or 'P' or 'F' or 'E')
+            {
+                targetDocId = trimmedMember;
+                var withoutPrefix = trimmedMember[2..];
+                var parenIdx = withoutPrefix.IndexOf('(');
+                var head = parenIdx >= 0 ? withoutPrefix[..parenIdx] : withoutPrefix;
+                var suffix = parenIdx >= 0 ? withoutPrefix[parenIdx..] : string.Empty;
+                var (_, splitMember) = SplitTypeAndMember(head);
+                targetMemberName = (splitMember ?? head) + suffix;
+            }
+        }
+
         // Parse symbol criteria regardless of whether a workspace compilation is available
         if (string.IsNullOrWhiteSpace(criteria.File) && !string.IsNullOrWhiteSpace(criteria.Symbol))
         {
@@ -223,6 +240,11 @@ public sealed class ILSpyDecompiler : IAssemblyDecompiler
                             symbol = eventSym.Type;
                         }
 
+                        if (symbol is IMethodSymbol { ReducedFrom: not null } reducedMethod)
+                        {
+                            symbol = reducedMethod.ReducedFrom;
+                        }
+
                         if (symbol != null)
                         {
                             var containingType = (symbol as INamedTypeSymbol) ?? symbol.ContainingType;
@@ -233,6 +255,7 @@ public sealed class ILSpyDecompiler : IAssemblyDecompiler
                             if (symbol is not INamedTypeSymbol)
                             {
                                 targetMemberName = symbol.Name;
+                                targetDocId ??= symbol.OriginalDefinition.GetDocumentationCommentId();
                             }
 
                             if (compilation != null)
@@ -840,7 +863,7 @@ public sealed class ILSpyDecompiler : IAssemblyDecompiler
                 score = 30;
             }
 
-            if (score <= bestScore)
+            if (score < 0 || score + 100 <= bestScore)
             {
                 continue;
             }
@@ -952,6 +975,13 @@ public sealed class ILSpyDecompiler : IAssemblyDecompiler
         }
 
         var trimmed = memberQuery.Trim();
+        if (trimmed.Length > 2 &&
+            trimmed[1] == ':' &&
+            char.ToUpperInvariant(trimmed[0]) is 'M' or 'P' or 'F' or 'E')
+        {
+            trimmed = trimmed[2..].Trim();
+        }
+
         List<string>? paramTypes = null;
         int? paramCount = null;
         if (trimmed.StartsWith("this[", StringComparison.OrdinalIgnoreCase) && trimmed.EndsWith(']'))
@@ -966,23 +996,42 @@ public sealed class ILSpyDecompiler : IAssemblyDecompiler
         }
         else
         {
-            var parenIdx = trimmed.IndexOf('(');
-            if (parenIdx >= 0)
+            var explicitIndexerIdx = trimmed.LastIndexOf(".this[", StringComparison.OrdinalIgnoreCase);
+            if (explicitIndexerIdx < 0)
             {
-                var closeParen = trimmed.LastIndexOf(')');
-                var inside = closeParen > parenIdx
-                    ? trimmed[(parenIdx + 1)..closeParen].Trim()
-                    : trimmed[(parenIdx + 1)..].Trim();
-                trimmed = trimmed[..parenIdx].Trim();
-                if (string.IsNullOrEmpty(inside))
-                {
-                    paramCount = 0;
-                    paramTypes = [];
-                }
-                else
+                explicitIndexerIdx = trimmed.LastIndexOf("#this[", StringComparison.OrdinalIgnoreCase);
+            }
+
+            if (explicitIndexerIdx >= 0 && trimmed.EndsWith(']'))
+            {
+                var inside = trimmed[(explicitIndexerIdx + 6)..^1].Trim();
+                trimmed = trimmed[..(explicitIndexerIdx + 5)] + "[]";
+                if (!string.IsNullOrEmpty(inside))
                 {
                     paramTypes = SplitGenericOrParamList(inside);
                     paramCount = paramTypes.Count;
+                }
+            }
+            else
+            {
+                var parenIdx = trimmed.IndexOf('(');
+                if (parenIdx >= 0)
+                {
+                    var closeParen = trimmed.LastIndexOf(')');
+                    var inside = closeParen > parenIdx
+                        ? trimmed[(parenIdx + 1)..closeParen].Trim()
+                        : trimmed[(parenIdx + 1)..].Trim();
+                    trimmed = trimmed[..parenIdx].Trim();
+                    if (string.IsNullOrEmpty(inside))
+                    {
+                        paramCount = 0;
+                        paramTypes = [];
+                    }
+                    else
+                    {
+                        paramTypes = SplitGenericOrParamList(inside);
+                        paramCount = paramTypes.Count;
+                    }
                 }
             }
         }
@@ -1036,6 +1085,9 @@ public sealed class ILSpyDecompiler : IAssemblyDecompiler
 
         trimmed = memberPrefix + memberLeaf;
         var normalizedExplicit = trimmed.Replace('#', '.');
+        var explicitIndexerItemAlias = normalizedExplicit.EndsWith(".this[]", StringComparison.OrdinalIgnoreCase)
+            ? normalizedExplicit[..^"this[]".Length] + "Item"
+            : null;
         var cleanMemberName = NormalizeMemberName(normalizedExplicit);
         var isExplicitThisIndexer = string.Equals(normalizedExplicit, "this[]", StringComparison.OrdinalIgnoreCase) ||
                                     string.Equals(normalizedExplicit, "this", StringComparison.OrdinalIgnoreCase);
@@ -1059,9 +1111,10 @@ public sealed class ILSpyDecompiler : IAssemblyDecompiler
             }
             else if (normalizedExplicit.Contains('.', StringComparison.Ordinal) &&
                      m.IsExplicitInterfaceImplementation &&
-                     (m.Name.EndsWith("." + normalizedExplicit, StringComparison.OrdinalIgnoreCase) ||
-                      string.Equals(m.Name, normalizedExplicit, StringComparison.OrdinalIgnoreCase) ||
-                      StripGenericArgsFromInterfaceName(m.Name).EndsWith("." + StripGenericArgsFromInterfaceName(normalizedExplicit), StringComparison.OrdinalIgnoreCase)))
+                     (MatchesExplicitInterfaceName(m.Name, normalizedExplicit) ||
+                      (explicitIndexerItemAlias != null &&
+                       m.SymbolKind == ICSharpCode.Decompiler.TypeSystem.SymbolKind.Indexer &&
+                       MatchesExplicitInterfaceName(m.Name, explicitIndexerItemAlias))))
             {
                 score += 120;
             }
@@ -1131,6 +1184,20 @@ public sealed class ILSpyDecompiler : IAssemblyDecompiler
             .OrderByDescending(c => c.Score)
             .Select(c => c.Member)
             .FirstOrDefault();
+    }
+
+    private static bool MatchesExplicitInterfaceName(string actualMemberName, string requestedName)
+    {
+        if (string.Equals(actualMemberName, requestedName, StringComparison.OrdinalIgnoreCase) ||
+            actualMemberName.EndsWith("." + requestedName, StringComparison.OrdinalIgnoreCase))
+        {
+            return true;
+        }
+
+        var actualStripped = StripGenericArgsFromInterfaceName(actualMemberName);
+        var requestedStripped = StripGenericArgsFromInterfaceName(requestedName);
+        return string.Equals(actualStripped, requestedStripped, StringComparison.OrdinalIgnoreCase) ||
+               actualStripped.EndsWith("." + requestedStripped, StringComparison.OrdinalIgnoreCase);
     }
 
     private static string StripGenericArgsFromInterfaceName(string name)
@@ -1858,9 +1925,20 @@ public sealed class ILSpyDecompiler : IAssemblyDecompiler
                                 return (exactShared, false);
                             }
 
+                            var preferredMajor = NuGetVersion.TryParse(runtimeVer, out var parsedRuntimeVer)
+                                ? parsedRuntimeVer.Major
+                                : Environment.Version.Major;
                             var bestShared = Directory.EnumerateDirectories(sharedFwDir)
-                                .OrderByDescending(d => Path.GetFileName(d), StringComparer.OrdinalIgnoreCase)
-                                .Select(d => Path.Combine(d, fileName))
+                                .Select(d =>
+                                {
+                                    var dirName = Path.GetFileName(d);
+                                    return (Path: d, DirName: dirName, Parsed: NuGetVersion.TryParse(dirName, out var v) ? v : null);
+                                })
+                                .OrderByDescending(x => x.Parsed != null ? 1 : 0)
+                                .ThenByDescending(x => x.Parsed != null ? (x.Parsed.Major == preferredMajor ? 2 : (x.Parsed.Major < preferredMajor ? 1 : 0)) : -1)
+                                .ThenByDescending(x => x.Parsed)
+                                .ThenByDescending(x => x.DirName, StringComparer.OrdinalIgnoreCase)
+                                .Select(x => Path.Combine(x.Path, fileName))
                                 .FirstOrDefault(File.Exists);
                             if (bestShared != null)
                             {
@@ -1895,15 +1973,18 @@ public sealed class ILSpyDecompiler : IAssemblyDecompiler
                 var libDir = NuGetPackageResolver.FindSubdirectoryCaseInsensitive(packageRoot, "lib");
                 if (libDir != null)
                 {
-                    var (libAssemblies, _, _) = NuGetPackageResolver.SelectTargetFrameworkAssemblies(
+                    var (libAssemblies, _, selectedIsRefOnly) = NuGetPackageResolver.SelectTargetFrameworkAssemblies(
                         packageRoot,
                         NuGetFramework.ParseFolder(tfmSegment),
                         allowFallbackToHighest: true);
-                    var matchingLib = libAssemblies.FirstOrDefault(p =>
-                        string.Equals(Path.GetFileName(p), dllName, StringComparison.OrdinalIgnoreCase));
-                    if (matchingLib != null && File.Exists(matchingLib))
+                    if (!selectedIsRefOnly)
                     {
-                        return (matchingLib, false);
+                        var matchingLib = libAssemblies.FirstOrDefault(p =>
+                            string.Equals(Path.GetFileName(p), dllName, StringComparison.OrdinalIgnoreCase));
+                        if (matchingLib != null && File.Exists(matchingLib))
+                        {
+                            return (matchingLib, false);
+                        }
                     }
                 }
 

@@ -213,6 +213,52 @@ app.Use(async (context, next) =>
     }
 });
 
+// Lifecycle hooks & watcher setup (created before endpoints so /api/reload can recover watcher after failed init)
+var lifetime = app.Services.GetRequiredService<IHostApplicationLifetime>();
+DebouncedFileWatcher? watcher = null;
+var watcherStarted = 0;
+if (!isStandalone)
+{
+    try
+    {
+        watcher = new DebouncedFileWatcher(Path.GetDirectoryName(solutionPath)!, workspace);
+    }
+    catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+    {
+        SafeConsoleError($"[csnav] File watcher unavailable: {ex.Message}");
+    }
+}
+
+bool TryStartWatcher()
+{
+    if (watcher == null || lifetime.ApplicationStopping.IsCancellationRequested)
+    {
+        return false;
+    }
+
+    if (Interlocked.CompareExchange(ref watcherStarted, 1, 0) != 0)
+    {
+        return false;
+    }
+
+    try
+    {
+        watcher.Start();
+        return true;
+    }
+    catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+    {
+        Interlocked.Exchange(ref watcherStarted, 0);
+        SafeConsoleError($"[csnav] File watcher unavailable: {ex.Message}");
+        return false;
+    }
+    catch
+    {
+        Interlocked.Exchange(ref watcherStarted, 0);
+        throw;
+    }
+}
+
 // Endpoints
 app.MapPost("/api/references", async (FindReferencesRequest req, FindReferencesHandler handler, CancellationToken ct) =>
     Results.Json(await handler.HandleAsync(req, ct), NavJsonSerializer.Options));
@@ -254,6 +300,7 @@ app.MapGet("/api/status", async (GetWorkspaceStatusHandler handler, Cancellation
 app.MapPost("/api/reload", async (ISolutionWorkspace ws, CancellationToken ct) =>
 {
     await ws.ReloadSolutionAsync(ct);
+    TryStartWatcher();
     return Results.Ok();
 });
 
@@ -266,21 +313,6 @@ app.MapPost("/api/shutdown", (IHostApplicationLifetime lifetime) =>
     });
     return Results.Ok(new { message = "Shutting down" });
 });
-
-// Lifecycle hooks: write discovery file on start, initialize workspace, cleanup on stop
-var lifetime = app.Services.GetRequiredService<IHostApplicationLifetime>();
-DebouncedFileWatcher? watcher = null;
-if (!isStandalone)
-{
-    try
-    {
-        watcher = new DebouncedFileWatcher(Path.GetDirectoryName(solutionPath)!, workspace);
-    }
-    catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
-    {
-        SafeConsoleError($"[csnav] File watcher unavailable: {ex.Message}");
-    }
-}
 
 // On POSIX systems, ignore SIGHUP so closing the invoking terminal or container session does not kill the daemon
 using PosixSignalRegistration? sighupRegistration = RegisterSighupHandler();
@@ -349,17 +381,15 @@ lifetime.ApplicationStarted.Register(() =>
             if (workspace is RoslynSolutionWorkspace roslynWorkspace)
             {
                 await roslynWorkspace.InitializeAsync();
-                try
+                if (TryStartWatcher())
                 {
-                    watcher?.Start();
                     SafeConsoleError($"[csnav] Workspace initialized and file watcher active.");
-                    Program.LogWorkspaceInitialized(app.Logger);
                 }
-                catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+                else
                 {
-                    SafeConsoleError($"[csnav] Workspace initialized (file watcher unavailable: {ex.Message}).");
-                    Program.LogWorkspaceInitialized(app.Logger);
+                    SafeConsoleError($"[csnav] Workspace initialized.");
                 }
+                Program.LogWorkspaceInitialized(app.Logger);
             }
             else
             {
