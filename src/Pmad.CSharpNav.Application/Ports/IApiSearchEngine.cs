@@ -27,5 +27,10 @@ public interface IApiSearchEngine
         ApiSearchCriteria criteria,
         CancellationToken ct = default);
 
+    Task<IReadOnlyList<ApiDefinition>> SearchPackageAsync(
+        ResolvedNuGetPackage package,
+        ApiSearchCriteria criteria,
+        CancellationToken ct = default);
+
     string GetIndexState();
 }

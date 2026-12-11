@@ -13,4 +13,7 @@ public sealed record ErrorResponse(
     string Message,
     string Code,
     string? Details = null,
-    IReadOnlyList<DisambiguationCandidateDto>? Candidates = null);
+    IReadOnlyList<DisambiguationCandidateDto>? Candidates = null,
+    string? Hint = null,
+    bool? WorkspaceRestored = null,
+    string? NuGetPackagesPath = null);

@@ -4,6 +4,7 @@ using Xunit;
 
 namespace Pmad.CSharpNav.Domain.Tests;
 
+[Collection("EnvironmentSensitive")]
 public class ContractsSerializationTests
 {
     [Fact]
@@ -180,5 +181,204 @@ public class ContractsSerializationTests
         var deserialized = NavJsonSerializer.Deserialize<SearchApiRequest>(json);
         deserialized.Should().NotBeNull();
         deserialized!.Patterns.Should().BeEquivalentTo(new[] { "Bar", "Baz" });
+    }
+
+    [Fact]
+    public void PackageContracts_RoundTrip_Correctly()
+    {
+        var searchReq = new PackageSearchRequest(
+            Query: "polly",
+            Prerelease: true,
+            ExactMatch: true,
+            SortBy: "downloads",
+            Limit: 10,
+            Offset: 5,
+            NuGetSource: "https://api.nuget.org/v3/index.json",
+            WorkingDirectory: "C:\\work");
+
+        var searchReqJson = NavJsonSerializer.Serialize(searchReq);
+        var searchReqRt = NavJsonSerializer.Deserialize<PackageSearchRequest>(searchReqJson);
+        searchReqRt.Should().BeEquivalentTo(searchReq);
+
+        var searchRes = new PackageSearchResponse(
+            Query: "polly",
+            TotalMatches: 1,
+            Offset: 0,
+            Limit: 20,
+            Truncated: false,
+            Results:
+            [
+                new PackageSearchItemDto(
+                    Id: "Polly",
+                    Version: "8.4.2",
+                    Description: "Resilience library",
+                    Authors: "App vNext",
+                    TotalDownloads: 412_000_000,
+                    ProjectUrl: "https://github.com/App-vNext/Polly",
+                    Tags: ["resilience", "retry"],
+                    Verified: true)
+            ]);
+
+        var searchResJson = NavJsonSerializer.Serialize(searchRes);
+        searchResJson.Should().NotContain("nextOffset");
+        var searchResRt = NavJsonSerializer.Deserialize<PackageSearchResponse>(searchResJson);
+        searchResRt.Should().BeEquivalentTo(searchRes);
+
+        var readmeReq = new PackageReadmeRequest("Polly", "8.4.2", "nuget.org", "C:\\work");
+        var readmeReqRt = NavJsonSerializer.Deserialize<PackageReadmeRequest>(NavJsonSerializer.Serialize(readmeReq));
+        readmeReqRt.Should().Be(readmeReq);
+
+        var readmeRes = new PackageReadmeResponse("Polly", "8.4.2", true, "# Polly", null, "https://github.com/App-vNext/Polly");
+        var readmeResRt = NavJsonSerializer.Deserialize<PackageReadmeResponse>(NavJsonSerializer.Serialize(readmeRes));
+        readmeResRt.Should().Be(readmeRes);
+
+        var cleanRes = new PackageCleanResponse("C:\\cache\\packages", 3, 10240, 1);
+        var cleanResRt = NavJsonSerializer.Deserialize<PackageCleanResponse>(NavJsonSerializer.Serialize(cleanRes));
+        cleanResRt.Should().Be(cleanRes);
+
+        var decompileRes = new DecompileResponse("Polly", "Polly.ResiliencePipeline", null, "CSharp10", "class ResiliencePipeline {}", false, null, null, "Polly", "8.4.2", "net8.0", "workspace");
+        var decompileJson = NavJsonSerializer.Serialize(decompileRes);
+        decompileJson.Should().Contain("\"packageId\":\"Polly\"");
+        decompileJson.Should().Contain("\"packageVersion\":\"8.4.2\"");
+        decompileJson.Should().Contain("\"targetFramework\":\"net8.0\"");
+        decompileJson.Should().Contain("\"packageVersionSource\":\"workspace\"");
+        NavJsonSerializer.Deserialize<DecompileResponse>(decompileJson).Should().Be(decompileRes);
+    }
+
+    [Fact]
+    public void UnrestoredWorkspaceContracts_RoundTrip_Correctly()
+    {
+        var err = new ErrorResponse(
+            Error: "DECOMPILATION_FAILED",
+            Message: "Workspace is not restored.",
+            Code: "DECOMPILATION_FAILED",
+            Hint: "Run dotnet restore or pass --package",
+            WorkspaceRestored: false,
+            NuGetPackagesPath: "/cache/nuget");
+
+        var errJson = NavJsonSerializer.Serialize(err);
+        errJson.Should().Contain("\"workspaceRestored\":false");
+        errJson.Should().Contain("\"nuGetPackagesPath\":\"/cache/nuget\"");
+        errJson.Should().Contain("\"hint\":\"Run dotnet restore or pass --package\"");
+        NavJsonSerializer.Deserialize<ErrorResponse>(errJson).Should().Be(err);
+
+        var status = new WorkspaceStatusResponse(
+            SolutionName: "App",
+            SolutionPath: "/repo/App.sln",
+            ProjectCount: 2,
+            MemoryUsageBytes: 1024,
+            CacheStatus: "Ready",
+            SnapshotVersion: 1,
+            StartedAt: new DateTimeOffset(2026, 12, 10, 12, 0, 0, TimeSpan.Zero),
+            State: "ready",
+            IsRestored: false,
+            UnrestoredProjectCount: 1,
+            UnrestoredProjects: ["App.Core"],
+            RestoreHint: "Run dotnet restore");
+
+        var statusJson = NavJsonSerializer.Serialize(status);
+        statusJson.Should().Contain("\"isRestored\":false");
+        statusJson.Should().Contain("\"unrestoredProjectCount\":1");
+        statusJson.Should().Contain("\"unrestoredProjects\":[\"App.Core\"]");
+        var statusRt = NavJsonSerializer.Deserialize<WorkspaceStatusResponse>(statusJson);
+        statusRt.Should().BeEquivalentTo(status);
+    }
+
+    [Fact]
+    public void NavDiscovery_Standalone_And_PackagesDirOverride_BehaveAsExpected()
+    {
+        NavDiscovery.IsStandalone(NavConstants.StandaloneSolutionSentinel).Should().BeTrue();
+        NavDiscovery.IsStandalone("C:\\repo\\App.sln").Should().BeFalse();
+
+        var hash1 = NavDiscovery.ComputeSolutionHash(NavConstants.StandaloneSolutionSentinel);
+        var hash2 = NavDiscovery.ComputeSolutionHash("__standalone__");
+        hash1.Should().Be(hash2);
+        hash1.Should().HaveLength(16);
+
+        var originalEnv = Environment.GetEnvironmentVariable("CSNAV_PACKAGES_DIR");
+        var customDir = Path.Combine(Path.GetTempPath(), "csnav_pkg_dir_test_" + Guid.NewGuid().ToString("N"));
+        try
+        {
+            Environment.SetEnvironmentVariable("CSNAV_PACKAGES_DIR", customDir);
+            var resolvedDir = NavDiscovery.GetPackagesDirectory();
+            resolvedDir.Should().Be(Path.GetFullPath(customDir));
+            Directory.Exists(resolvedDir).Should().BeTrue();
+        }
+        finally
+        {
+            Environment.SetEnvironmentVariable("CSNAV_PACKAGES_DIR", originalEnv);
+            if (Directory.Exists(customDir))
+            {
+                Directory.Delete(customDir, recursive: true);
+            }
+        }
+    }
+
+    [Fact]
+    public async Task NavDiscovery_DeleteDiscoveryFile_RespectsExpectedPid_AndStatusIncludesTotalProjectCount()
+    {
+        var fakeSln = Path.Combine(Path.GetTempPath(), "csnav_pid_test_" + Guid.NewGuid().ToString("N") + ".sln");
+        try
+        {
+            await NavDiscovery.WriteDiscoveryFileAsync(fakeSln, port: 51234, token: "tok1");
+            var discoveryPath = NavDiscovery.GetDiscoveryFilePath(fakeSln);
+            File.Exists(discoveryPath).Should().BeTrue();
+
+            // Mismatched PID must NOT delete another daemon's discovery file
+            NavDiscovery.DeleteDiscoveryFile(fakeSln, expectedPid: Environment.ProcessId + 12345);
+            File.Exists(discoveryPath).Should().BeTrue();
+
+            // Matching PID deletes it
+            NavDiscovery.DeleteDiscoveryFile(fakeSln, expectedPid: Environment.ProcessId);
+            File.Exists(discoveryPath).Should().BeFalse();
+        }
+        finally
+        {
+            NavDiscovery.DeleteDiscoveryFile(fakeSln);
+        }
+
+        var status = new WorkspaceStatusResponse(
+            SolutionName: "App",
+            SolutionPath: "/repo/App.sln",
+            ProjectCount: 2,
+            MemoryUsageBytes: 1024,
+            CacheStatus: "Ready",
+            SnapshotVersion: 1,
+            StartedAt: new DateTimeOffset(2026, 12, 10, 12, 0, 0, TimeSpan.Zero),
+            State: "ready",
+            IsRestored: false,
+            UnrestoredProjectCount: 1,
+            UnrestoredProjects: ["App"],
+            RestoreHint: "Run dotnet restore",
+            TotalProjectCount: 1);
+
+        var json = NavJsonSerializer.Serialize(status);
+        json.Should().Contain("\"totalProjectCount\":1");
+        NavJsonSerializer.Deserialize<WorkspaceStatusResponse>(json).Should().BeEquivalentTo(status);
+    }
+
+    [Fact]
+    public async Task NavDiscovery_WriteDiscoveryFileAsync_WritesAtomically_WithoutLeavingTempFiles()
+    {
+        var fakeSln = Path.Combine(Path.GetTempPath(), "csnav_atomic_test_" + Guid.NewGuid().ToString("N") + ".sln");
+        try
+        {
+            await NavDiscovery.WriteDiscoveryFileAsync(fakeSln, port: 51235, token: "atomic-token");
+            var discoveryPath = NavDiscovery.GetDiscoveryFilePath(fakeSln);
+            File.Exists(discoveryPath).Should().BeTrue();
+
+            var readBack = await NavDiscovery.ReadDiscoveryFileAsync(fakeSln);
+            readBack.Should().NotBeNull();
+            readBack!.Port.Should().Be(51235);
+            readBack.Token.Should().Be("atomic-token");
+
+            var hash = NavDiscovery.ComputeSolutionHash(fakeSln);
+            var serversDir = NavDiscovery.GetServersDirectory();
+            Directory.EnumerateFiles(serversDir, $"{hash}.json.*.tmp").Should().BeEmpty();
+        }
+        finally
+        {
+            NavDiscovery.DeleteDiscoveryFile(fakeSln);
+        }
     }
 }

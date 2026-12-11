@@ -9,7 +9,12 @@ public sealed record ExploreTypeRequest(
     string Access = "all", // "all", "public", "internal"
     string? Framework = null,
     int Limit = NavConstants.DefaultLimit,
-    int Offset = 0);
+    int Offset = 0,
+    string? Package = null,
+    string? NuGetSource = null,
+    string? WorkingDirectory = null,
+    string? Assembly = null,
+    string? PackageVersion = null);
 
 public sealed record TypeSummaryDto(
     string Name,
@@ -43,4 +48,8 @@ public sealed record ExploreTypeResponse(
     int? Offset = null,
     int? Limit = null,
     bool? Truncated = null,
-    int? NextOffset = null);
+    int? NextOffset = null,
+    string? PackageId = null,
+    string? PackageVersion = null,
+    string? TargetFramework = null,
+    string? PackageVersionSource = null);

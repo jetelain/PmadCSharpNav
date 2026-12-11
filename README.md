@@ -17,6 +17,7 @@ A high-performance, machine-oriented C# code navigation engine designed for AI c
 - **Fast Public API Search**: Search declarations and external dependencies (NuGet/BCL) with wildcard patterns and MVID-keyed disk caching.
 - **Deep Member Exploration**: Inspect type signatures, inheritance, interfaces, constructors, methods, properties, and doc comments with partial class support.
 - **External Library Decompiler**: Built on `ICSharpCode.Decompiler` (ILSpy) to decompile external types and methods, automatically resolving reference assemblies (`Microsoft.NETCore.App.Ref`) to runtime implementation assemblies.
+- **Arbitrary NuGet Package & Offline `NUGET_PACKAGES` Support**: Search remote/local NuGet feeds (`csnav packages`), view package Markdown READMEs (`csnav readme`), and run `search`, `inspect`, or `decompile` against any arbitrary `--package <Id[@Version]>` (including 1-hop dependencies and `nuget.config` feeds) or automatically fall back to `NUGET_PACKAGES` on unrestored/read-only workspaces with actionable `server status` restore diagnostics.
 - **Agent-Friendly Output Formats**: Choose between concise human `text`, clean `markdown`, or dense token-efficient `json`.
 
 ---
@@ -109,7 +110,7 @@ File paths returned in results (`references`, candidates) are automatically form
 
 ### Commands
 
-#### 1. `definition` (alias `def`, `goto-def`, `find-def`) — Go To Definition
+#### 1. `definition` (aliases `definitions`, `def`, `goto-def`, `find-def`) — Go To Definition
 Navigate directly to where a symbol or identifier is defined in source or metadata (supports `.cs`, `.razor`, and `.cshtml` files):
 ```bash
 # Go to definition by symbol name
@@ -124,7 +125,7 @@ csnav definition --file src/Web/Components/OrderCard.razor --line 15 --column 20
 csnav definition --symbol "Order" --format json
 ```
 
-#### 2. `implementations` (alias `impl`, `goto-impl`, `find-impl`) — Go To Implementation
+#### 2. `implementations` (aliases `implementation`, `impl`, `goto-impl`, `find-impl`) — Go To Implementation
 Find all concrete implementations, overrides, or derived types (including Blazor components using `@implements`):
 ```bash
 # Find implementations of an interface (finds C# classes and Blazor .razor components)
@@ -141,7 +142,7 @@ csnav implementations --file src/Services/OrderService.cs --line 83 --column 34
 csnav implementations --symbol "IOrderRepository" --exclude-tests
 ```
 
-#### 3. `references` (alias `refs`) — Find References
+#### 3. `references` (aliases `reference`, `refs`, `ref`, `find-refs`) — Find References
 Find all usages, call sites, implementations, or overrides of a symbol or source location (searches across `.cs`, `.razor`, and `.cshtml` files):
 ```bash
 # By symbol name
@@ -198,22 +199,45 @@ csnav decompile --type "System.Uri"
 
 # Decompile specific member
 csnav decompile --type "System.Uri" --member "IsLoopback"
+
+# Decompile from any arbitrary NuGet package (even outside a solution)
+csnav decompile --package Polly@8.4.2 --symbol "Polly.ResiliencePipeline.ExecuteAsync"
 ```
 
-#### 7. `server` — Manage Background Daemon
-Control and inspect the background daemon for the active solution:
+#### 7. `package` (`package search` / `packages`, `package readme` / `readme`, `package clean`) — NuGet Package Discovery, README & Cache
+Explore arbitrary NuGet packages without modifying your solution or polluting `~/.nuget/packages`:
 ```bash
-# Check daemon status
+# Search NuGet feeds
+csnav packages "jwt" --sort-by downloads
+
+# Read a package's Markdown README
+csnav readme Polly@8.4.2
+
+# Search APIs or inspect types in an arbitrary package
+csnav search "*Retry*" --package Polly@8.4.2
+csnav inspect --package MediatR@12.4.1 --type IMediator --no-inherited
+
+# Clear csnav's isolated package cache (location overridable via CSNAV_PACKAGES_DIR)
+csnav package clean
+```
+
+#### 8. `server` — Manage Background Daemon
+Control and inspect the background daemon for the active solution (or standalone daemon via `--standalone`):
+```bash
+# Check daemon status (does not auto-spawn a daemon)
 csnav server status
+csnav server status --standalone
 
 # Start daemon in background
 csnav server start
+csnav server start --standalone
 
 # Reload workspace manually
 csnav server reload
 
 # Gracefully stop daemon
 csnav server stop
+csnav server stop --standalone
 ```
 
 ---
@@ -222,7 +246,7 @@ csnav server stop
 
 When a query is issued:
 1. `csnav` computes a SHA-256 hash of the normalized solution path.
-2. It looks for a discovery file in `%LOCALAPPDATA%/PmadCSharpNav/servers/<hash>.json`.
+2. It looks for a discovery file in `%LOCALAPPDATA%/PmadCSharpNav/servers/<hash>.json` on Windows, or `$XDG_STATE_HOME/PmadCSharpNav/servers/<hash>.json` (`~/.local/state/PmadCSharpNav/servers/<hash>.json`, falling back to `$XDG_RUNTIME_DIR` or a user-scoped temp directory) on Unix. Isolated package downloads default to `<state-dir>/packages` (overridable via `CSNAV_PACKAGES_DIR`).
 3. If no healthy daemon is found, the CLI acquires a per-solution lock (`<hash>.lock`), spawns `Pmad.CSharpNav.Server` in the background, and polls `/api/health` until ready.
 4. Each daemon generates a cryptographic bearer token saved with restricted permissions in the discovery file.
 5. Inactivity triggers automatic shutdown after 30 minutes of idle time.

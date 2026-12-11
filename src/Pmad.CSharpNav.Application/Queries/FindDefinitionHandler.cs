@@ -8,11 +8,16 @@ public sealed class FindDefinitionHandler
 {
     private readonly ISolutionWorkspace _workspace;
     private readonly IDefinitionFinder _finder;
+    private readonly INuGetPackageResolver? _packageResolver;
 
-    public FindDefinitionHandler(ISolutionWorkspace workspace, IDefinitionFinder finder)
+    public FindDefinitionHandler(
+        ISolutionWorkspace workspace,
+        IDefinitionFinder finder,
+        INuGetPackageResolver? packageResolver = null)
     {
         _workspace = workspace;
         _finder = finder;
+        _packageResolver = packageResolver;
     }
 
     public async Task<FindDefinitionResponse> HandleAsync(FindDefinitionRequest request, CancellationToken ct = default)
@@ -33,6 +38,17 @@ public sealed class FindDefinitionHandler
 
             if (targetResult == null)
             {
+                var restoreInfo = snapshot.RestoreInfo ?? _workspace.GetRestoreInfo();
+                if (restoreInfo is { IsRestored: false })
+                {
+                    throw new NavException(
+                        "SYMBOL_NOT_FOUND",
+                        $"No symbol found at {request.File}:{request.Line}:{col}. {WorkspaceDiagnosticHelper.FormatUnrestoredPrefix(restoreInfo)}",
+                        hint: WorkspaceDiagnosticHelper.BuildUnrestoredHint(),
+                        workspaceRestored: false,
+                        nuGetPackagesPath: WorkspaceDiagnosticHelper.ResolveNuGetPackagesPath(_packageResolver, snapshot.SolutionPath));
+                }
+
                 throw new NavException(
                     "SYMBOL_NOT_FOUND",
                     $"No symbol found at {request.File}:{request.Line}:{col}");
@@ -44,6 +60,17 @@ public sealed class FindDefinitionHandler
 
             if (candidates.Count == 0)
             {
+                var restoreInfo = snapshot.RestoreInfo ?? _workspace.GetRestoreInfo();
+                if (restoreInfo is { IsRestored: false })
+                {
+                    throw new NavException(
+                        "SYMBOL_NOT_FOUND",
+                        $"No symbol matching '{request.Symbol}' was found in the workspace. {WorkspaceDiagnosticHelper.FormatUnrestoredPrefix(restoreInfo)}",
+                        hint: WorkspaceDiagnosticHelper.BuildUnrestoredHint(),
+                        workspaceRestored: false,
+                        nuGetPackagesPath: WorkspaceDiagnosticHelper.ResolveNuGetPackagesPath(_packageResolver, snapshot.SolutionPath));
+                }
+
                 throw new NavException(
                     "SYMBOL_NOT_FOUND",
                     $"No symbol matching '{request.Symbol}' was found in the workspace.");

@@ -343,6 +343,69 @@ public sealed class NavDaemonClientTests : IDisposable
         }
     }
 
+    [Fact]
+    public void IsLikelyDaemonProcess_RejectsStaleTimestampAndInvalidPids()
+    {
+        NavDaemonClient.IsLikelyDaemonProcess(0, DateTimeOffset.UtcNow).Should().BeFalse();
+        NavDaemonClient.IsLikelyDaemonProcess(-1, DateTimeOffset.UtcNow).Should().BeFalse();
+
+        // Simulate PID reuse: current process started well after a much older discovery timestamp
+        NavDaemonClient.IsLikelyDaemonProcess(
+            Environment.ProcessId,
+            DateTimeOffset.UtcNow.AddMinutes(-10)).Should().BeFalse();
+    }
+
+    [Fact]
+    public async Task StopDaemonAsync_KillsUnresponsiveDaemonProcessAndDeletesDiscoveryFile()
+    {
+        var hungSln = Path.Combine(_tempDir, "HungTest.sln");
+        File.WriteAllText(hungSln, "");
+
+        using var client = new NavDaemonClient();
+        int daemonPid = 0;
+        try
+        {
+            var startedInfo = await client.EnsureDaemonRunningAsync(hungSln, progress: null, allowWmi: false);
+            daemonPid = startedInfo.Pid;
+
+            NavDaemonClient.IsLikelyDaemonProcess(daemonPid, startedInfo.StartedAt).Should().BeTrue();
+            NavDaemonClient.IsLikelyDaemonProcess(daemonPid, startedInfo.StartedAt.AddMinutes(-10)).Should().BeFalse();
+
+            // Obtain an unused port so PingHealthAsync fails immediately, simulating an unresponsive/hung daemon
+            int closedPort;
+            using (var probe = new System.Net.Sockets.TcpListener(System.Net.IPAddress.Loopback, 0))
+            {
+                probe.Start();
+                closedPort = ((System.Net.IPEndPoint)probe.LocalEndpoint).Port;
+            }
+
+            var hungDiscovery = startedInfo with { Port = closedPort };
+            var discoveryPath = NavDiscovery.GetDiscoveryFilePath(hungSln);
+            await File.WriteAllTextAsync(
+                discoveryPath,
+                System.Text.Json.JsonSerializer.Serialize(hungDiscovery, NavJsonSerializer.IndentedOptions));
+
+            using var proc = System.Diagnostics.Process.GetProcessById(daemonPid);
+            proc.HasExited.Should().BeFalse();
+
+            var stopped = await client.StopDaemonAsync(hungSln);
+            stopped.Should().BeTrue();
+
+            File.Exists(discoveryPath).Should().BeFalse();
+            proc.WaitForExit(3000).Should().BeTrue();
+        }
+        finally
+        {
+            KillProcessSafe(daemonPid);
+            NavDiscovery.DeleteDiscoveryFile(hungSln);
+            var lockFile = NavDiscovery.GetLockFilePath(hungSln);
+            if (File.Exists(lockFile))
+            {
+                File.Delete(lockFile);
+            }
+        }
+    }
+
     private static void KillProcessSafe(int pid)
     {
         if (pid <= 0)

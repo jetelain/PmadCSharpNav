@@ -15,8 +15,40 @@
     <NoWarn>$(NoWarn);CA1707;CA1861</NoWarn>
   </PropertyGroup>
 
-  <!-- MSBuildLocator requirement: do not copy MSBuild runtime assemblies to output folder in projects referencing Roslyn MSBuild -->
-  <ItemGroup Condition="'$(MSBuildProjectName)' != 'Pmad.CSharpNav.Domain' and '$(MSBuildProjectName)' != 'Pmad.CSharpNav.Contracts' and '$(MSBuildProjectName)' != 'Pmad.CSharpNav.Domain.Tests'">
+  <!-- Projects that host Roslyn MSBuild (MSBuildLocator) and so must not copy MSBuild runtime assemblies. Defined once to avoid drift. -->
+  <PropertyGroup>
+    <UsesRoslynMSBuildHost Condition="'$(MSBuildProjectName)' != 'Pmad.CSharpNav.Domain' and '$(MSBuildProjectName)' != 'Pmad.CSharpNav.Contracts' and '$(MSBuildProjectName)' != 'Pmad.CSharpNav.Application' and '$(MSBuildProjectName)' != 'Pmad.CSharpNav.Cli' and '$(MSBuildProjectName)' != 'Pmad.CSharpNav.Domain.Tests' and '$(MSBuildProjectName)' != 'Pmad.CSharpNav.Application.Tests'">true</UsesRoslynMSBuildHost>
+  </PropertyGroup>
+
+  <!-- MSBuildLocator requirement: do not copy MSBuild runtime assemblies to output folder in projects referencing Roslyn MSBuild.
+       NuGet.Frameworks is intentionally excluded from this restriction so it ships alongside NuGet.Protocol even on runtime-only hosts. -->
+  <PropertyGroup Condition="'$(UsesRoslynMSBuildHost)' == 'true'">
+    <DisableMSBuildAssemblyCopyCheck>true</DisableMSBuildAssemblyCopyCheck>
+  </PropertyGroup>
+
+  <ItemGroup Condition="'$(UsesRoslynMSBuildHost)' == 'true'">
     <PackageReference Include="Microsoft.Build.Framework" Version="17.11.48" ExcludeAssets="runtime" PrivateAssets="all" />
   </ItemGroup>
+
+  <Target Name="EnsureMSBuildCoreAssembliesNotCopied" AfterTargets="ResolvePackageAssets" Condition="'$(DisableMSBuildAssemblyCopyCheck)' == 'true'">
+    <ItemGroup>
+      <_MSBuildCoreCopyLocalItems Include="@(RuntimeCopyLocalItems->WithMetadataValue('NuGetPackageId', 'Microsoft.Build'))" />
+      <_MSBuildCoreCopyLocalItems Include="@(RuntimeCopyLocalItems->WithMetadataValue('NuGetPackageId', 'Microsoft.Build.Framework'))" />
+      <_MSBuildCoreCopyLocalItems Include="@(RuntimeCopyLocalItems->WithMetadataValue('NuGetPackageId', 'Microsoft.Build.Utilities.Core'))" />
+      <_MSBuildCoreCopyLocalItems Include="@(RuntimeCopyLocalItems->WithMetadataValue('NuGetPackageId', 'Microsoft.Build.Tasks.Core'))" />
+      <_MSBuildCoreCopyLocalItems Include="@(RuntimeCopyLocalItems->WithMetadataValue('NuGetPackageId', 'Microsoft.Build.Engine'))" />
+      <_MSBuildCoreCopyLocalItems Include="@(RuntimeCopyLocalItems->WithMetadataValue('NuGetPackageId', 'Microsoft.Build.Conversion.Core'))" />
+      <_MSBuildCoreCopyLocalItems Include="@(RuntimeCopyLocalItems->WithMetadataValue('NuGetPackageId', 'Microsoft.Build.Runtime'))" />
+      <_MSBuildCoreCopyLocalItems Include="@(RuntimeCopyLocalItems->WithMetadataValue('NuGetPackageId', 'Microsoft.Build.Localization'))" />
+      <_MSBuildCoreCopyLocalItems Include="@(RuntimeCopyLocalItems->WithMetadataValue('NuGetPackageId', 'Microsoft.NET.StringTools'))" />
+      <MSBuildCoreAssembliesCopyLocalItems Include="@(_MSBuildCoreCopyLocalItems->WithMetadataValue('CopyLocal', 'true')->WithMetadataValue('AssetType', 'runtime'))" />
+      <_DistinctMSBuildCorePackagesReferencedPoorly Include="@(MSBuildCoreAssembliesCopyLocalItems->Metadata('NuGetPackageId')->Distinct())" />
+    </ItemGroup>
+
+    <Error
+      Condition="@(_DistinctMSBuildCorePackagesReferencedPoorly->Count()) > 0"
+      Code="MSBL001"
+      Text="A PackageReference to the package '%(_DistinctMSBuildCorePackagesReferencedPoorly.NuGetPackageId)' at version '%(_DistinctMSBuildCorePackagesReferencedPoorly.NuGetPackageVersion)' is present in this project without ExcludeAssets=&quot;runtime&quot; and PrivateAssets=&quot;all&quot; set. This can cause errors at run-time due to MSBuild assembly-loading."
+      HelpLink="https://aka.ms/msbuild/locator/diagnostics/MSBL001" />
+  </Target>
 </Project>

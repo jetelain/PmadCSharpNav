@@ -8,13 +8,30 @@ namespace Pmad.CSharpNav.Cli.Client;
 public sealed class NavDaemonClient : IDisposable
 {
     private static readonly object s_processStartLock = new();
-    private readonly HttpClient _httpClient = new();
+    private static readonly TimeSpan s_pingTimeout = TimeSpan.FromSeconds(3);
+    private static readonly TimeSpan s_requestTimeout = TimeSpan.FromSeconds(105);
+    private static readonly TimeSpan s_reloadTimeout = TimeSpan.FromSeconds(135);
+    private readonly HttpClient _httpClient = new() { Timeout = Timeout.InfiniteTimeSpan };
     private bool _isDisposed;
 
-    public static string ResolveSolutionPath(string? specifiedPath)
+    public static string NormalizeSolutionPath(string solutionPath) =>
+        NavDiscovery.IsStandalone(solutionPath)
+            ? NavConstants.StandaloneSolutionSentinel
+            : Path.GetFullPath(solutionPath);
+
+    public static string ResolveSolutionPath(string? specifiedPath, bool allowStandalone = false)
     {
         if (!string.IsNullOrWhiteSpace(specifiedPath))
         {
+            if (NavDiscovery.IsStandalone(specifiedPath.Trim()))
+            {
+                if (!allowStandalone)
+                {
+                    throw new InvalidOperationException("This command requires a C# solution or project (.slnx, .sln, or .csproj).");
+                }
+                return NavConstants.StandaloneSolutionSentinel;
+            }
+
             var fullPath = Path.GetFullPath(specifiedPath);
             if (File.Exists(fullPath) || Directory.Exists(fullPath))
             {
@@ -22,6 +39,7 @@ public sealed class NavDaemonClient : IDisposable
                 {
                     var found = FindSolutionInDir(fullPath);
                     if (found != null) return found;
+                    throw new FileNotFoundException($"No .slnx, .sln, or .csproj found in directory: {specifiedPath}");
                 }
                 return fullPath;
             }
@@ -37,14 +55,19 @@ public sealed class NavDaemonClient : IDisposable
             current = current.Parent;
         }
 
+        if (allowStandalone)
+        {
+            return NavConstants.StandaloneSolutionSentinel;
+        }
+
         throw new FileNotFoundException("No .slnx, .sln, or .csproj found in current or parent directories.");
     }
 
     private static string? FindSolutionInDir(string dir)
     {
-        return Directory.GetFiles(dir, "*.slnx").FirstOrDefault()
-            ?? Directory.GetFiles(dir, "*.sln").FirstOrDefault()
-            ?? Directory.GetFiles(dir, "*.csproj").FirstOrDefault();
+        return Directory.GetFiles(dir, "*.slnx").OrderBy(p => p, StringComparer.OrdinalIgnoreCase).FirstOrDefault()
+            ?? Directory.GetFiles(dir, "*.sln").OrderBy(p => p, StringComparer.OrdinalIgnoreCase).FirstOrDefault()
+            ?? Directory.GetFiles(dir, "*.csproj").OrderBy(p => p, StringComparer.OrdinalIgnoreCase).FirstOrDefault();
     }
 
     public Task<DiscoveryInfo> EnsureDaemonRunningAsync(string solutionPath, CancellationToken ct = default)
@@ -59,7 +82,7 @@ public sealed class NavDaemonClient : IDisposable
         bool allowWmi,
         CancellationToken ct = default)
     {
-        var fullPath = Path.GetFullPath(solutionPath);
+        var fullPath = NormalizeSolutionPath(solutionPath);
 
         // Fast path: if daemon is already running and healthy, avoid taking the lock
         var existing = await NavDiscovery.ReadDiscoveryFileAsync(fullPath, ct);
@@ -84,12 +107,17 @@ public sealed class NavDaemonClient : IDisposable
                 {
                     await progress.WriteLineAsync($"[csnav] Daemon contract version mismatch (expected {NavConstants.CurrentContractVersion}, found {info.Version}). Restarting daemon...");
                 }
-                await StopDaemonAsync(fullPath, ct);
+                await StopDaemonUnlockedAsync(fullPath, ct);
                 info = null;
             }
-            else if (IsProcessAlive(info.Pid) && await PingHealthAsync(info, ct))
+            else if (IsProcessAlive(info.Pid))
             {
-                return info;
+                if (await PingHealthAsync(info, ct))
+                {
+                    return info;
+                }
+
+                await StopDaemonUnlockedAsync(fullPath, ct);
             }
         }
 
@@ -98,9 +126,19 @@ public sealed class NavDaemonClient : IDisposable
 
         if (progress != null)
         {
-            await progress.WriteLineAsync($"[csnav] Starting background daemon for {Path.GetFileName(fullPath)}...");
+            var targetLabel = NavDiscovery.IsStandalone(fullPath) ? "standalone mode" : Path.GetFileName(fullPath);
+            await progress.WriteLineAsync($"[csnav] Starting background daemon for {targetLabel}...");
         }
         using var serverProcess = StartBackgroundServer(fullPath, allowWmi, out var hasRedirectedError);
+        var stderrBuffer = new StringBuilder();
+        CancellationTokenSource? stderrDrainCts = null;
+        Task? stderrDrainTask = null;
+        if (serverProcess != null && hasRedirectedError)
+        {
+            stderrDrainCts = new CancellationTokenSource();
+            stderrDrainTask = DrainStandardErrorAsync(serverProcess, stderrBuffer, stderrDrainCts.Token);
+        }
+
         try
         {
             // Poll health endpoint
@@ -111,9 +149,26 @@ public sealed class NavDaemonClient : IDisposable
 
                 if (serverProcess != null && HasProcessExited(serverProcess))
                 {
-                    var errorDetail = hasRedirectedError
-                        ? await TryReadStandardErrorAsync(serverProcess, ct)
-                        : null;
+                    if (stderrDrainTask != null)
+                    {
+                        try
+                        {
+                            await stderrDrainTask.WaitAsync(TimeSpan.FromSeconds(2), ct);
+                        }
+                        catch (OperationCanceledException) when (ct.IsCancellationRequested)
+                        {
+                            throw;
+                        }
+                        catch
+                        {
+                        }
+                    }
+
+                    string? errorDetail;
+                    lock (stderrBuffer)
+                    {
+                        errorDetail = stderrBuffer.Length > 0 ? stderrBuffer.ToString().Trim() : null;
+                    }
                     var hasExitCode = TryGetExitCode(serverProcess, out var exitCode);
 
                     if (!string.IsNullOrWhiteSpace(errorDetail))
@@ -131,7 +186,10 @@ public sealed class NavDaemonClient : IDisposable
                 }
 
                 info = await NavDiscovery.ReadDiscoveryFileAsync(fullPath, ct);
-                if (info != null && await PingHealthAsync(info, ct))
+                if (info != null &&
+                    info.Version == NavConstants.CurrentContractVersion &&
+                    (serverProcess == null || (TryGetProcessId(serverProcess, out var expectedPid) && info.Pid == expectedPid)) &&
+                    await PingHealthAsync(info, ct))
                 {
                     if (progress != null)
                     {
@@ -145,6 +203,17 @@ public sealed class NavDaemonClient : IDisposable
         }
         finally
         {
+            if (stderrDrainCts != null)
+            {
+                try
+                {
+                    await stderrDrainCts.CancelAsync();
+                }
+                catch
+                {
+                }
+            }
+
             if (serverProcess != null && hasRedirectedError)
             {
                 try
@@ -155,6 +224,19 @@ public sealed class NavDaemonClient : IDisposable
                 {
                 }
             }
+
+            if (stderrDrainTask != null)
+            {
+                try
+                {
+                    await stderrDrainTask.WaitAsync(TimeSpan.FromMilliseconds(200), CancellationToken.None);
+                }
+                catch
+                {
+                }
+            }
+
+            stderrDrainCts?.Dispose();
         }
     }
 
@@ -223,17 +305,14 @@ public sealed class NavDaemonClient : IDisposable
         };
         httpRequest.Headers.Authorization = new AuthenticationHeaderValue("Bearer", discovery.Token);
 
-        using var response = await _httpClient.SendAsync(httpRequest, ct);
-        var responseContent = await response.Content.ReadAsStringAsync(ct);
+        using var timeoutCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        timeoutCts.CancelAfter(s_requestTimeout);
+        using var response = await _httpClient.SendAsync(httpRequest, timeoutCts.Token);
+        var responseContent = await response.Content.ReadAsStringAsync(timeoutCts.Token);
 
         if (!response.IsSuccessStatusCode)
         {
-            var err = NavJsonSerializer.Deserialize<ErrorResponse>(responseContent);
-            if (err != null)
-            {
-                throw new NavClientException(err.Code, err.Message, err.Candidates);
-            }
-            throw new HttpRequestException($"Server responded with {(int)response.StatusCode}: {responseContent}");
+            ThrowResponseError(response.StatusCode, responseContent);
         }
 
         var result = NavJsonSerializer.Deserialize<TResponse>(responseContent);
@@ -251,22 +330,27 @@ public sealed class NavDaemonClient : IDisposable
         CancellationToken ct = default)
     {
         var discovery = await EnsureDaemonRunningAsync(solutionPath, ct);
+        return await GetAsync<TResponse>(discovery, endpoint, ct);
+    }
+
+    public async Task<TResponse> GetAsync<TResponse>(
+        DiscoveryInfo discovery,
+        string endpoint,
+        CancellationToken ct = default)
+    {
         var url = $"http://127.0.0.1:{discovery.Port}{endpoint}";
 
         using var httpRequest = new HttpRequestMessage(HttpMethod.Get, url);
         httpRequest.Headers.Authorization = new AuthenticationHeaderValue("Bearer", discovery.Token);
 
-        using var response = await _httpClient.SendAsync(httpRequest, ct);
-        var responseContent = await response.Content.ReadAsStringAsync(ct);
+        using var timeoutCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        timeoutCts.CancelAfter(s_requestTimeout);
+        using var response = await _httpClient.SendAsync(httpRequest, timeoutCts.Token);
+        var responseContent = await response.Content.ReadAsStringAsync(timeoutCts.Token);
 
         if (!response.IsSuccessStatusCode)
         {
-            var err = NavJsonSerializer.Deserialize<ErrorResponse>(responseContent);
-            if (err != null)
-            {
-                throw new NavClientException(err.Code, err.Message, err.Candidates);
-            }
-            throw new HttpRequestException($"Server responded with {(int)response.StatusCode}: {responseContent}");
+            ThrowResponseError(response.StatusCode, responseContent);
         }
 
         var result = NavJsonSerializer.Deserialize<TResponse>(responseContent);
@@ -278,11 +362,43 @@ public sealed class NavDaemonClient : IDisposable
         return result;
     }
 
+    internal static void ThrowResponseError(System.Net.HttpStatusCode statusCode, string responseContent)
+    {
+        ErrorResponse? err = null;
+        if (!string.IsNullOrWhiteSpace(responseContent))
+        {
+            try
+            {
+                err = NavJsonSerializer.Deserialize<ErrorResponse>(responseContent);
+            }
+            catch (System.Text.Json.JsonException)
+            {
+                // Non-JSON error response (e.g. plain-text 401/403/404)
+            }
+        }
+
+        if (err != null && (!string.IsNullOrWhiteSpace(err.Code) || !string.IsNullOrWhiteSpace(err.Error) || !string.IsNullOrWhiteSpace(err.Message)))
+        {
+            var code = !string.IsNullOrWhiteSpace(err.Code)
+                ? err.Code
+                : (!string.IsNullOrWhiteSpace(err.Error) ? err.Error : $"HTTP_{(int)statusCode}");
+            var message = !string.IsNullOrWhiteSpace(err.Message)
+                ? err.Message
+                : (!string.IsNullOrWhiteSpace(err.Details) ? err.Details : $"Server responded with {(int)statusCode}.");
+            throw new NavClientException(code, message, err.Candidates, err.Hint, err.WorkspaceRestored, err.NuGetPackagesPath);
+        }
+
+        throw new HttpRequestException($"Server responded with {(int)statusCode}: {responseContent}");
+    }
+
     public async Task<DiscoveryInfo?> GetRunningDiscoveryAsync(string solutionPath, CancellationToken ct = default)
     {
-        var fullPath = Path.GetFullPath(solutionPath);
+        var fullPath = NormalizeSolutionPath(solutionPath);
         var info = await NavDiscovery.ReadDiscoveryFileAsync(fullPath, ct);
-        if (info != null && IsProcessAlive(info.Pid) && await PingHealthAsync(info, ct))
+        if (info != null &&
+            info.Version == NavConstants.CurrentContractVersion &&
+            IsProcessAlive(info.Pid) &&
+            await PingHealthAsync(info, ct))
         {
             return info;
         }
@@ -291,27 +407,118 @@ public sealed class NavDaemonClient : IDisposable
 
     public async Task<bool> StopDaemonAsync(string solutionPath, CancellationToken ct = default)
     {
-        var fullPath = Path.GetFullPath(solutionPath);
-        var info = await GetRunningDiscoveryAsync(fullPath, ct);
+        var fullPath = NormalizeSolutionPath(solutionPath);
+        using var fileLock = await AcquireSolutionLockAsync(fullPath, TimeSpan.FromSeconds(15), ct);
+        return await StopDaemonUnlockedAsync(fullPath, ct);
+    }
+
+    private async Task<bool> StopDaemonUnlockedAsync(string fullPath, CancellationToken ct)
+    {
+        var info = await NavDiscovery.ReadDiscoveryFileAsync(fullPath, ct);
         if (info == null)
         {
-            NavDiscovery.DeleteDiscoveryFile(fullPath);
             return false;
+        }
+
+        if (!IsProcessAlive(info.Pid))
+        {
+            NavDiscovery.DeleteDiscoveryFile(fullPath, info.Pid);
+            return false;
+        }
+
+        if (!await PingHealthAsync(info, ct))
+        {
+            if (!IsLikelyDaemonProcess(info.Pid, info.StartedAt))
+            {
+                NavDiscovery.DeleteDiscoveryFile(fullPath, info.Pid);
+                return false;
+            }
+
+            TryKillProcess(info.Pid);
+            NavDiscovery.DeleteDiscoveryFile(fullPath, info.Pid);
+            return true;
         }
 
         try
         {
             using var httpRequest = new HttpRequestMessage(HttpMethod.Post, $"http://127.0.0.1:{info.Port}/api/shutdown");
             httpRequest.Headers.Authorization = new AuthenticationHeaderValue("Bearer", info.Token);
-            await _httpClient.SendAsync(httpRequest, ct);
+            using var shutdownCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+            shutdownCts.CancelAfter(s_pingTimeout);
+            await _httpClient.SendAsync(httpRequest, shutdownCts.Token);
         }
         catch
         {
             // Ignore error if process shuts down abruptly
         }
 
-        NavDiscovery.DeleteDiscoveryFile(fullPath);
+        var waitSw = Stopwatch.StartNew();
+        while (waitSw.Elapsed < TimeSpan.FromSeconds(5) && IsProcessAlive(info.Pid))
+        {
+            try
+            {
+                await Task.Delay(50, ct);
+            }
+            catch (OperationCanceledException)
+            {
+                break;
+            }
+        }
+
+        if (IsProcessAlive(info.Pid))
+        {
+            TryKillProcess(info.Pid);
+        }
+
+        NavDiscovery.DeleteDiscoveryFile(fullPath, info.Pid);
         return true;
+    }
+
+    internal static bool IsLikelyDaemonProcess(int pid, DateTimeOffset discoveryStartedAt)
+    {
+        if (pid <= 0)
+        {
+            return false;
+        }
+
+        try
+        {
+            using var proc = Process.GetProcessById(pid);
+            if (proc.HasExited)
+            {
+                return false;
+            }
+
+            var name = proc.ProcessName;
+            if (!string.Equals(name, "dotnet", StringComparison.OrdinalIgnoreCase) &&
+                !string.Equals(name, "Pmad.CSharpNav.Server", StringComparison.OrdinalIgnoreCase))
+            {
+                return false;
+            }
+
+            var startUtc = proc.StartTime.ToUniversalTime();
+            var startedUtc = discoveryStartedAt.UtcDateTime;
+            return startUtc >= startedUtc.AddMinutes(-5) &&
+                   startUtc <= startedUtc.AddSeconds(30);
+        }
+        catch
+        {
+            return false;
+        }
+    }
+
+    private static void TryKillProcess(int pid)
+    {
+        try
+        {
+            using var proc = Process.GetProcessById(pid);
+            proc.Kill(entireProcessTree: false);
+            proc.WaitForExit(1000);
+        }
+        catch
+        {
+            // Process may have exited concurrently or lack permission
+        }
     }
 
     public async Task ReloadSolutionAsync(string solutionPath, CancellationToken ct = default)
@@ -319,18 +526,26 @@ public sealed class NavDaemonClient : IDisposable
         var discovery = await EnsureDaemonRunningAsync(solutionPath, ct);
         using var httpRequest = new HttpRequestMessage(HttpMethod.Post, $"http://127.0.0.1:{discovery.Port}/api/reload");
         httpRequest.Headers.Authorization = new AuthenticationHeaderValue("Bearer", discovery.Token);
-        using var response = await _httpClient.SendAsync(httpRequest, ct);
-        response.EnsureSuccessStatusCode();
+        using var reloadCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        reloadCts.CancelAfter(s_reloadTimeout);
+        using var response = await _httpClient.SendAsync(httpRequest, reloadCts.Token);
+        if (!response.IsSuccessStatusCode)
+        {
+            var responseContent = await response.Content.ReadAsStringAsync(reloadCts.Token);
+            ThrowResponseError(response.StatusCode, responseContent);
+        }
     }
 
     private async Task<bool> PingHealthAsync(DiscoveryInfo info, CancellationToken ct)
     {
         try
         {
+            using var pingCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+            pingCts.CancelAfter(s_pingTimeout);
             using var req = new HttpRequestMessage(HttpMethod.Get, $"http://127.0.0.1:{info.Port}/api/health");
             req.Headers.Authorization = new AuthenticationHeaderValue("Bearer", info.Token);
 
-            using var res = await _httpClient.SendAsync(req, ct);
+            using var res = await _httpClient.SendAsync(req, pingCts.Token);
             return res.IsSuccessStatusCode;
         }
         catch
@@ -378,36 +593,49 @@ public sealed class NavDaemonClient : IDisposable
         }
     }
 
-    private static async Task<string?> TryReadStandardErrorAsync(Process serverProcess, CancellationToken ct)
+    private static bool TryGetProcessId(Process process, out int pid)
     {
-        var sb = new StringBuilder();
         try
         {
-            using var readCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
-            readCts.CancelAfter(TimeSpan.FromSeconds(2));
+            pid = process.Id;
+            return pid > 0;
+        }
+        catch
+        {
+            pid = 0;
+            return false;
+        }
+    }
+
+    private static async Task DrainStandardErrorAsync(Process serverProcess, StringBuilder sb, CancellationToken ct)
+    {
+        try
+        {
             var buffer = new char[1024];
-            while (sb.Length < 8192)
+            while (!ct.IsCancellationRequested)
             {
                 var read = await serverProcess.StandardError
-                    .ReadAsync(buffer.AsMemory(), readCts.Token)
+                    .ReadAsync(buffer.AsMemory(), ct)
                     .ConfigureAwait(false);
                 if (read == 0)
                 {
                     break;
                 }
-                sb.Append(buffer, 0, read);
+
+                lock (sb)
+                {
+                    var remaining = 8192 - sb.Length;
+                    if (remaining > 0)
+                    {
+                        sb.Append(buffer, 0, Math.Min(read, remaining));
+                    }
+                }
             }
-        }
-        catch (OperationCanceledException) when (ct.IsCancellationRequested)
-        {
-            throw;
         }
         catch
         {
-            // Return whatever was captured before read timeout or stream error
+            // Expected on cancellation or stream close
         }
-
-        return sb.Length > 0 ? sb.ToString().Trim() : null;
     }
 
     internal static Process? StartBackgroundServer(string solutionPath, bool allowWmi = true)
@@ -418,14 +646,18 @@ public sealed class NavDaemonClient : IDisposable
         hasRedirectedError = false;
         var serverAssembly = FindServerAssembly();
         var dotnetHost = FindDotNetHost();
-        var arguments = $"\"{serverAssembly}\" --solution \"{solutionPath}\"";
-        var workingDir = Path.GetDirectoryName(solutionPath);
+        var workingDir = NavDiscovery.IsStandalone(solutionPath) ? null : Path.GetDirectoryName(solutionPath);
 
         if (OperatingSystem.IsWindows() &&
             allowWmi &&
-            !string.Equals(Environment.GetEnvironmentVariable("CSNAV_DISABLE_WMI"), "1", StringComparison.Ordinal))
+            !ShouldBypassWmiForEnvironment())
         {
-            var commandLine = $"\"{dotnetHost}\" {arguments}";
+            var commandLine = string.Join(
+                " ",
+                QuoteWindowsCommandLineArg(dotnetHost),
+                QuoteWindowsCommandLineArg(serverAssembly),
+                "--solution",
+                QuoteWindowsCommandLineArg(solutionPath));
             if (WindowsProcessLauncher.TryStartViaWmi(commandLine, workingDir, out var pid))
             {
                 if (pid > 0)
@@ -450,7 +682,6 @@ public sealed class NavDaemonClient : IDisposable
         var psi = new ProcessStartInfo
         {
             FileName = dotnetHost,
-            Arguments = arguments,
             WorkingDirectory = !string.IsNullOrWhiteSpace(workingDir) && Directory.Exists(workingDir) ? workingDir : string.Empty,
             UseShellExecute = false,
             CreateNoWindow = true,
@@ -459,6 +690,9 @@ public sealed class NavDaemonClient : IDisposable
             RedirectStandardOutput = true,
             RedirectStandardError = true
         };
+        psi.ArgumentList.Add(serverAssembly);
+        psi.ArgumentList.Add("--solution");
+        psi.ArgumentList.Add(solutionPath);
 
         Process? process;
         lock (s_processStartLock)
@@ -490,6 +724,120 @@ public sealed class NavDaemonClient : IDisposable
         }
 
         return process;
+    }
+
+    internal static string QuoteWindowsCommandLineArg(string arg)
+    {
+        if (string.IsNullOrEmpty(arg))
+        {
+            return "\"\"";
+        }
+
+        if (!arg.Any(c => char.IsWhiteSpace(c) || c == '"'))
+        {
+            return arg;
+        }
+
+        var sb = new StringBuilder(arg.Length + 4);
+        sb.Append('"');
+        var backslashes = 0;
+        foreach (var c in arg)
+        {
+            if (c == '\\')
+            {
+                backslashes++;
+            }
+            else if (c == '"')
+            {
+                sb.Append('\\', backslashes * 2 + 1);
+                sb.Append('"');
+                backslashes = 0;
+            }
+            else
+            {
+                if (backslashes > 0)
+                {
+                    sb.Append('\\', backslashes);
+                    backslashes = 0;
+                }
+                sb.Append(c);
+            }
+        }
+
+        if (backslashes > 0)
+        {
+            sb.Append('\\', backslashes * 2);
+        }
+        sb.Append('"');
+        return sb.ToString();
+    }
+
+    internal static bool ShouldBypassWmiForEnvironment()
+    {
+        if (string.Equals(Environment.GetEnvironmentVariable("CSNAV_DISABLE_WMI"), "1", StringComparison.Ordinal))
+        {
+            return true;
+        }
+
+        string[] envOverrides =
+        [
+            "CSNAV_PACKAGES_DIR",
+            "NUGET_PACKAGES",
+            "NUGET_CREDENTIALPROVIDERS_PATH",
+            "HTTP_PROXY",
+            "HTTPS_PROXY",
+            "ALL_PROXY",
+            "NO_PROXY",
+            "NUGET_HTTP_CACHE_PATH",
+            "NUGET_PLUGINS_CACHE_PATH",
+            "VSS_NUGET_EXTERNAL_FEED_ENDPOINTS",
+            "SSL_CERT_FILE",
+            "SSL_CERT_DIR",
+            "DOTNET_CLI_HOME",
+            "DOTNET_ROOT"
+        ];
+
+        foreach (var name in envOverrides)
+        {
+            if (!string.IsNullOrEmpty(Environment.GetEnvironmentVariable(name)))
+            {
+                return true;
+            }
+        }
+
+        if (OperatingSystem.IsWindows())
+        {
+            var currentLocalAppData = Environment.GetEnvironmentVariable("LOCALAPPDATA");
+            var defaultLocalAppData = Environment.GetEnvironmentVariable("LOCALAPPDATA", EnvironmentVariableTarget.User);
+            if (string.IsNullOrWhiteSpace(defaultLocalAppData))
+            {
+                var userProfile = Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
+                if (!string.IsNullOrWhiteSpace(userProfile))
+                {
+                    defaultLocalAppData = Path.Combine(userProfile, "AppData", "Local");
+                }
+            }
+
+            if (!string.IsNullOrWhiteSpace(currentLocalAppData) &&
+                !string.IsNullOrWhiteSpace(defaultLocalAppData))
+            {
+                try
+                {
+                    var normCurrent = Path.GetFullPath(currentLocalAppData).TrimEnd('\\', '/');
+                    var normDefault = Path.GetFullPath(defaultLocalAppData).TrimEnd('\\', '/');
+                    if (!string.Equals(normCurrent, normDefault, StringComparison.OrdinalIgnoreCase))
+                    {
+                        return true;
+                    }
+                }
+                catch
+                {
+                    return true;
+                }
+            }
+        }
+
+        return false;
     }
 
     private static string FindDotNetHost()
@@ -537,11 +885,23 @@ public sealed class NavClientException : Exception
 {
     public string Code { get; }
     public IReadOnlyList<DisambiguationCandidateDto>? Candidates { get; }
+    public string? Hint { get; }
+    public bool? WorkspaceRestored { get; }
+    public string? NuGetPackagesPath { get; }
 
-    public NavClientException(string code, string message, IReadOnlyList<DisambiguationCandidateDto>? candidates = null)
+    public NavClientException(
+        string code,
+        string message,
+        IReadOnlyList<DisambiguationCandidateDto>? candidates = null,
+        string? hint = null,
+        bool? workspaceRestored = null,
+        string? nuGetPackagesPath = null)
         : base(message)
     {
         Code = code;
         Candidates = candidates;
+        Hint = hint;
+        WorkspaceRestored = workspaceRestored;
+        NuGetPackagesPath = nuGetPackagesPath;
     }
 }

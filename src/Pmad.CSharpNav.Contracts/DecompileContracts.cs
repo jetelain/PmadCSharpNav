@@ -8,7 +8,11 @@ public sealed record DecompileRequest(
     string? File = null,
     int? Line = null,
     int? Column = null,
-    string? Framework = null);
+    string? Framework = null,
+    string? Package = null,
+    string? NuGetSource = null,
+    string? WorkingDirectory = null,
+    string? PackageVersion = null);
 
 public sealed record DecompileResponse(
     string Assembly,
@@ -18,4 +22,8 @@ public sealed record DecompileResponse(
     string Source,
     bool IsReferenceAssemblyOnly = false,
     long? SnapshotVersion = null,
-    bool? Stale = null);
+    bool? Stale = null,
+    string? PackageId = null,
+    string? PackageVersion = null,
+    string? TargetFramework = null,
+    string? PackageVersionSource = null);

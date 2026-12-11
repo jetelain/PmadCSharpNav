@@ -1,11 +1,13 @@
 using System.CommandLine;
 using AwesomeAssertions;
+using Pmad.CSharpNav.Cli.Client;
 using Pmad.CSharpNav.Cli.Commands;
 using Pmad.CSharpNav.Cli.Formatting;
 using Pmad.CSharpNav.Contracts;
 
 namespace Pmad.CSharpNav.IntegrationTests;
 
+[Collection("EnvironmentSensitive")]
 public sealed class OutputFormatterTests
 {
     [Fact]
@@ -451,5 +453,230 @@ public sealed class OutputFormatterTests
         textOutput.Should().StartWith("Target: IOrderRepository (Interface)");
         textOutput.Should().Contain("Implementations (1 of 1):");
         textOutput.Should().NotContain("| Location |");
+    }
+
+    [Fact]
+    public void FormatPackageSearch_FormatPackageReadme_And_FormatPackageClean_WorkAcrossFormats()
+    {
+        var searchRes = new PackageSearchResponse(
+            Query: "polly",
+            TotalMatches: 1,
+            Offset: 0,
+            Limit: 20,
+            Truncated: false,
+            Results:
+            [
+                new PackageSearchItemDto(
+                    Id: "Polly",
+                    Version: "8.4.2",
+                    Description: "Resilience library.",
+                    Authors: "App vNext",
+                    TotalDownloads: 412_000_000,
+                    ProjectUrl: "https://github.com/App-vNext/Polly",
+                    Tags: ["resilience"],
+                    Verified: true)
+            ]);
+
+        var mdSearch = OutputFormatter.FormatPackageSearch(searchRes, "markdown");
+        mdSearch.Should().Contain("| Package ID | Latest Version | Downloads | Description |");
+        mdSearch.Should().Contain("| **Polly** | 8.4.2 | 412M | Resilience library. |");
+
+        var textSearch = OutputFormatter.FormatPackageSearch(searchRes, "text");
+        textSearch.Should().Be("Polly 8.4.2 (412M downloads) - Resilience library.");
+
+        var jsonSearch = OutputFormatter.FormatPackageSearch(searchRes, "json");
+        jsonSearch.Should().Contain("\"id\":\"Polly\"");
+
+        var readmeFound = new PackageReadmeResponse("Polly", "8.4.2", true, "# Polly Title\n\nBody text.");
+        OutputFormatter.FormatPackageReadme(readmeFound, "markdown").Should().Be("# Polly Title\n\nBody text.");
+        OutputFormatter.FormatPackageReadme(readmeFound, "text").Should().Be("# Polly Title\n\nBody text.");
+        OutputFormatter.FormatPackageReadme(readmeFound, "json").Should().Contain("\"found\":true");
+
+        var readmeMissing = new PackageReadmeResponse("LegacyPkg", "1.0.0", false, null, "Legacy description", "https://example.org");
+        var mdMissing = OutputFormatter.FormatPackageReadme(readmeMissing, "markdown");
+        mdMissing.Should().Contain("No embedded README found for `LegacyPkg@1.0.0`.");
+        mdMissing.Should().Contain("**Summary:** Legacy description");
+        mdMissing.Should().Contain("**Project URL:** https://example.org");
+
+        var cleanRes = new PackageCleanResponse("C:\\cache\\packages", 2, 2048, 1);
+        OutputFormatter.FormatPackageClean(cleanRes, "markdown").Should().Contain("Cleaned **2** package version(s), reclaimed **2 KB**").And.Contain("1 locked file(s) skipped");
+        OutputFormatter.FormatPackageClean(cleanRes, "text").Should().Contain("Cleaned 2 package version(s), reclaimed 2 KB").And.Contain("1 locked file(s) skipped");
+        OutputFormatter.FormatPackageClean(cleanRes, "json").Should().Contain("\"removedPackages\":2");
+    }
+
+    [Fact]
+    public void FormatDecompile_FormatExplore_And_FormatApiSearch_RenderPackageMetadata()
+    {
+        var decompileRes = new DecompileResponse(
+            Assembly: "Polly.Core",
+            Type: "Polly.ResiliencePipeline",
+            Member: "Execute",
+            LanguageVersion: "CSharp10",
+            Source: "public void Execute() {}",
+            PackageId: "Polly",
+            PackageVersion: "8.4.2",
+            TargetFramework: "net8.0");
+        OutputFormatter.FormatDecompile(decompileRes, "markdown").Should().Contain("// Package: Polly@8.4.2 (net8.0)");
+        OutputFormatter.FormatDecompile(decompileRes, "text").Should().Contain("// Package: Polly@8.4.2 (net8.0)");
+
+        var exploreRes = new ExploreTypeResponse(
+            Type: new TypeSummaryDto("IMediator", "MediatR.IMediator", "Interface", "Public", []),
+            PackageId: "MediatR",
+            PackageVersion: "12.4.1",
+            TargetFramework: "net8.0");
+        OutputFormatter.FormatExplore(exploreRes, "markdown").Should().Contain("- **Package:** `MediatR@12.4.1` (net8.0)");
+        OutputFormatter.FormatExplore(exploreRes, "text").Should().Contain("Package: MediatR@12.4.1 (net8.0)");
+
+        var searchRes = new SearchApiResponse(
+            Query: "*",
+            Scope: "package:Bogus@35.0.0",
+            TotalMatches: 0,
+            Offset: 0,
+            Limit: 50,
+            Truncated: false,
+            Results: [],
+            PackageId: "Bogus",
+            PackageVersion: "35.0.0",
+            TargetFramework: "net8.0",
+            PackageVersionSource: "cache-latest",
+            Hint: "Workspace is not restored.");
+        OutputFormatter.FormatApiSearch(searchRes, "markdown").Should()
+            .Contain("— Bogus@35.0.0 (net8.0)")
+            .And.Contain("NUGET_PACKAGES")
+            .And.Contain("> **Note:** Workspace is not restored.");
+        OutputFormatter.FormatApiSearch(searchRes, "text").Should()
+            .Contain("— Bogus@35.0.0 (net8.0)")
+            .And.Contain("NUGET_PACKAGES")
+            .And.Contain("Note: Workspace is not restored.");
+    }
+
+    [Fact]
+    public void FormatPackageSearch_And_PackageMetadata_HandleNullDescriptions_Truncation_NullTfm_And_Colors()
+    {
+        var pkgSearch = new PackageSearchResponse(
+            Query: "polly",
+            TotalMatches: 20,
+            Offset: 0,
+            Limit: 20,
+            Truncated: true,
+            NextOffset: 20,
+            Results:
+            [
+                new PackageSearchItemDto("NullDesc", "1.0.0", null!, null, null, null, [], false),
+                new PackageSearchItemDto("EmptyDesc", "2.0.0", "   ", null, 1500, null, [], false)
+            ]);
+
+        var textPkg = OutputFormatter.FormatPackageSearch(pkgSearch, "text");
+        textPkg.Should().Contain("NullDesc 1.0.0").And.NotContain("NullDesc 1.0.0 -");
+        textPkg.Should().Contain("EmptyDesc 2.0.0 (1.5K downloads)").And.NotContain("downloads) -");
+        textPkg.Should().Contain("--offset 20");
+
+        var mdPkg = OutputFormatter.FormatPackageSearch(pkgSearch, "markdown");
+        mdPkg.Should().Contain("| **NullDesc** | 1.0.0 | - |  |");
+        mdPkg.Should().Contain("`--offset 20`");
+
+        // Null TargetFramework omits empty ()
+        var decompileNullTfm = new DecompileResponse("Polly", "Polly.Policy", null, "CSharp10", "class Policy {}", false, null, null, "Polly", "8.4.2", null);
+        OutputFormatter.FormatDecompile(decompileNullTfm, "markdown").Should().Contain("// Package: Polly@8.4.2").And.NotContain("()");
+        OutputFormatter.FormatDecompile(decompileNullTfm, "text").Should().Contain("// Package: Polly@8.4.2").And.NotContain("()");
+
+        var exploreNullTfm = new ExploreTypeResponse(
+            new TypeSummaryDto("Policy", "Polly.Policy", "Class", "Public", []),
+            PackageId: "Polly",
+            PackageVersion: "8.4.2",
+            TargetFramework: null);
+        OutputFormatter.FormatExplore(exploreNullTfm, "markdown").Should().Contain("`Polly@8.4.2`").And.NotContain("()");
+        OutputFormatter.FormatExplore(exploreNullTfm, "text").Should().Contain("Package: Polly@8.4.2").And.NotContain("()");
+
+        // Color span in FormatApiSearch keeps `--package ...` intact
+        var coloredSearch = OutputFormatter.FormatApiSearch(new SearchApiResponse(
+            Query: "*",
+            Scope: "package:Bogus@35.0.0",
+            TotalMatches: 0,
+            Offset: 0,
+            Limit: 50,
+            Truncated: false,
+            Results: [],
+            PackageId: "Bogus",
+            PackageVersion: "35.0.0",
+            TargetFramework: null,
+            PackageVersionSource: "cache-latest"), "markdown", useColor: true);
+        coloredSearch.Should().Contain("`--package Bogus@<version>`");
+        coloredSearch.Should().NotContain("()");
+    }
+
+    [Fact]
+    public async Task WriteErrors_EmitStructuredJsonInJsonMode_AndFormattedErrorsInTextMode()
+    {
+        var originalOut = Console.Out;
+        var originalErr = Console.Error;
+        try
+        {
+            using var outWriter = new StringWriter();
+            using var errWriter = new StringWriter();
+            Console.SetOut(outWriter);
+            Console.SetError(errWriter);
+
+            var clientEx = new NavClientException(
+                "TYPE_NOT_FOUND",
+                "Missing type.",
+                hint: "Run dotnet restore",
+                workspaceRestored: false,
+                nuGetPackagesPath: "/cache/nuget");
+
+            await OutputFormatter.WriteNavClientErrorAsync(clientEx, "json", ColorTheme.None);
+            var jsonLine = outWriter.ToString().Trim();
+            var parsed = NavJsonSerializer.Deserialize<ErrorResponse>(jsonLine);
+            parsed.Should().NotBeNull();
+            parsed!.Code.Should().Be("TYPE_NOT_FOUND");
+            parsed.Hint.Should().Be("Run dotnet restore");
+            parsed.WorkspaceRestored.Should().BeFalse();
+            parsed.NuGetPackagesPath.Should().Be("/cache/nuget");
+
+            await OutputFormatter.WriteExceptionErrorAsync(new FileNotFoundException("No solution"), "json", ColorTheme.None);
+            var allJsonLines = outWriter.ToString().Split(Environment.NewLine, StringSplitOptions.RemoveEmptyEntries);
+            NavJsonSerializer.Deserialize<ErrorResponse>(allJsonLines[^1])!.Code.Should().Be("SOLUTION_NOT_FOUND");
+
+            await OutputFormatter.WriteNavClientErrorAsync(clientEx, "text", ColorTheme.None);
+            await OutputFormatter.WriteLocalErrorAsync("CUSTOM_ERR", "Something failed", "markdown", ColorTheme.None);
+            var errText = errWriter.ToString();
+            errText.Should().Contain("Error [TYPE_NOT_FOUND]: Missing type.");
+            errText.Should().Contain("Hint: Run dotnet restore");
+            errText.Should().Contain("Error [CUSTOM_ERR]: Something failed");
+        }
+        finally
+        {
+            Console.SetOut(originalOut);
+            Console.SetError(originalErr);
+        }
+    }
+
+    [Fact]
+    public void FormatExploreAndDecompile_TextMode_IncludesInterfacesMemberAndRefAssemblyWarning()
+    {
+        var explore = new ExploreTypeResponse(
+            new TypeSummaryDto(
+                Name: "MyService",
+                FullName: "MyApp.MyService",
+                Kind: "Class",
+                Accessibility: "Public",
+                Modifiers: ["sealed"],
+                BaseType: "System.Object",
+                Interfaces: ["MyApp.IService", "System.IDisposable"]));
+
+        var exploreText = OutputFormatter.FormatExplore(explore, "text");
+        exploreText.Should().Contain("Interfaces: MyApp.IService, System.IDisposable");
+
+        var decompile = new DecompileResponse(
+            Assembly: "System.Runtime",
+            Type: "System.Uri",
+            Member: "IsLoopback",
+            LanguageVersion: "CSharp10",
+            Source: "public bool IsLoopback { get; }",
+            IsReferenceAssemblyOnly: true);
+
+        var decompileText = OutputFormatter.FormatDecompile(decompile, "text");
+        decompileText.Should().Contain("(System.Uri.IsLoopback)");
+        decompileText.Should().Contain("// Warning: Reference assembly only (no method bodies)");
     }
 }

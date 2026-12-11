@@ -34,6 +34,17 @@ public sealed class GlobalOptions
     {
         SolutionOption.Aliases.Add("-s");
         FrameworkOption.Aliases.Add("-f");
+        FormatOption.Validators.Add(result =>
+        {
+            var val = result.GetValue(FormatOption);
+            if (!string.IsNullOrWhiteSpace(val) &&
+                !val.Equals("markdown", StringComparison.OrdinalIgnoreCase) &&
+                !val.Equals("json", StringComparison.OrdinalIgnoreCase) &&
+                !val.Equals("text", StringComparison.OrdinalIgnoreCase))
+            {
+                result.AddError($"Invalid --format value '{val}'. Expected 'markdown', 'json', or 'text'.");
+            }
+        });
     }
 
     public static string GetDefaultFormat()

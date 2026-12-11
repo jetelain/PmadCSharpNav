@@ -11,28 +11,49 @@ namespace Pmad.CSharpNav.Infrastructure.Workspace;
 /// </summary>
 public sealed class RoslynWorkspaceSnapshot : IWorkspaceSnapshot
 {
-    private readonly ConcurrentDictionary<ProjectId, Task<Compilation?>> _compilationCache = new();
+    private readonly ConcurrentDictionary<ProjectId, Task<Compilation?>> _compilationCache;
 
     public long SnapshotVersion { get; }
     public string SolutionPath { get; }
     public bool IsStale { get; }
+    public WorkspaceRestoreInfo? RestoreInfo { get; }
+    internal WorkspaceProjectMetadata? ProjectMetadata { get; }
     public Solution Solution { get; }
 
     public RoslynWorkspaceSnapshot(
         Solution solution,
         string solutionPath,
         long snapshotVersion,
-        bool isStale = false)
+        bool isStale = false,
+        WorkspaceRestoreInfo? restoreInfo = null)
+        : this(solution, solutionPath, snapshotVersion, isStale, restoreInfo, null, new ConcurrentDictionary<ProjectId, Task<Compilation?>>())
+    {
+    }
+
+    internal RoslynWorkspaceSnapshot(
+        Solution solution,
+        string solutionPath,
+        long snapshotVersion,
+        bool isStale,
+        WorkspaceRestoreInfo? restoreInfo,
+        WorkspaceProjectMetadata? projectMetadata,
+        ConcurrentDictionary<ProjectId, Task<Compilation?>>? compilationCache = null)
     {
         Solution = solution;
         SolutionPath = solutionPath;
         SnapshotVersion = snapshotVersion;
         IsStale = isStale;
+        RestoreInfo = restoreInfo;
+        ProjectMetadata = projectMetadata;
+        _compilationCache = compilationCache ?? new ConcurrentDictionary<ProjectId, Task<Compilation?>>();
     }
+
+    internal RoslynWorkspaceSnapshot WithIsStale(bool isStale, WorkspaceRestoreInfo? restoreInfo = null) =>
+        new(Solution, SolutionPath, SnapshotVersion, isStale, restoreInfo ?? RestoreInfo, ProjectMetadata, _compilationCache);
 
     public Task<Compilation?> GetCompilationAsync(ProjectId projectId, CancellationToken ct = default)
     {
-        return _compilationCache.GetOrAdd(
+        var task = _compilationCache.GetOrAdd(
             projectId,
             async id =>
             {
@@ -61,6 +82,8 @@ public sealed class RoslynWorkspaceSnapshot : IWorkspaceSnapshot
                     throw;
                 }
             });
+
+        return ct.CanBeCanceled ? task.WaitAsync(ct) : task;
     }
 
     public DocumentId? FindDocumentId(string filePath)

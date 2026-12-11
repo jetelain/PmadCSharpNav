@@ -14,4 +14,9 @@ public sealed record WorkspaceStatusResponse(
     string CacheStatus,
     long SnapshotVersion,
     DateTimeOffset StartedAt,
-    string State = "ready");
+    string State = "ready",
+    bool? IsRestored = null,
+    int? UnrestoredProjectCount = null,
+    IReadOnlyList<string>? UnrestoredProjects = null,
+    string? RestoreHint = null,
+    int? TotalProjectCount = null);

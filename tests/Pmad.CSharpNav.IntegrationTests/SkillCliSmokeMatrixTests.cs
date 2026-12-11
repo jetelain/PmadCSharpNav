@@ -16,6 +16,7 @@ namespace Pmad.CSharpNav.IntegrationTests;
 /// JSON pagination field, and recovery workflow documented in SKILL.md stays
 /// synchronized with the CLI and daemon implementation.
 /// </summary>
+[Collection("EnvironmentSensitive")]
 public sealed class SkillCliSmokeMatrixTests : IAsyncLifetime, IDisposable
 {
     private string _tempDir = null!;
@@ -216,6 +217,9 @@ public sealed class SkillCliSmokeMatrixTests : IAsyncLifetime, IDisposable
         root.Add(SearchCommand.Create(globals, client));
         root.Add(InspectCommand.Create(globals, client));
         root.Add(DecompileCommand.Create(globals, client));
+        root.Add(PackageCommand.Create(globals, client));
+        root.Add(PackageCommand.CreatePackagesAlias(globals, client));
+        root.Add(PackageCommand.CreateReadmeAlias(globals, client));
         root.Add(ServerCommand.Create(globals, client));
         root.Add(SkillsCommand.Create());
         return root;

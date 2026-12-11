@@ -5,7 +5,8 @@ namespace Pmad.CSharpNav.Application.Ports;
 public sealed record ExploreOptions(
     bool NoInherited = false,
     string Access = "all", // "all", "public", "internal"
-    string? Framework = null);
+    string? Framework = null,
+    string? Assembly = null);
 
 public sealed record TypeExplorationResult(
     string Name,
@@ -36,4 +37,15 @@ public interface ITypeExplorer
         int column,
         ExploreOptions options,
         CancellationToken ct = default);
+
+    Task<TypeExplorationResult?> ExploreTypeInPackageAsync(
+        ResolvedNuGetPackage package,
+        string typeName,
+        ExploreOptions options,
+        CancellationToken ct = default);
+
+    Task<TypeExplorationResult?> ExploreTypeInRuntimeAsync(
+        string typeName,
+        ExploreOptions options,
+        CancellationToken ct = default) => Task.FromResult<TypeExplorationResult?>(null);
 }
