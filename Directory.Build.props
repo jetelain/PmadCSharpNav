@@ -17,11 +17,11 @@
 
   <!-- MSBuildLocator requirement: do not copy MSBuild runtime assemblies to output folder in projects referencing Roslyn MSBuild.
        NuGet.Frameworks is intentionally excluded from this restriction so it ships alongside NuGet.Protocol even on runtime-only hosts. -->
-  <PropertyGroup Condition="'$(MSBuildProjectName)' != 'Pmad.CSharpNav.Domain' and '$(MSBuildProjectName)' != 'Pmad.CSharpNav.Contracts' and '$(MSBuildProjectName)' != 'Pmad.CSharpNav.Domain.Tests'">
+  <PropertyGroup Condition="'$(MSBuildProjectName)' != 'Pmad.CSharpNav.Domain' and '$(MSBuildProjectName)' != 'Pmad.CSharpNav.Contracts' and '$(MSBuildProjectName)' != 'Pmad.CSharpNav.Application' and '$(MSBuildProjectName)' != 'Pmad.CSharpNav.Cli' and '$(MSBuildProjectName)' != 'Pmad.CSharpNav.Domain.Tests' and '$(MSBuildProjectName)' != 'Pmad.CSharpNav.Application.Tests'">
     <DisableMSBuildAssemblyCopyCheck>true</DisableMSBuildAssemblyCopyCheck>
   </PropertyGroup>
 
-  <ItemGroup Condition="'$(MSBuildProjectName)' != 'Pmad.CSharpNav.Domain' and '$(MSBuildProjectName)' != 'Pmad.CSharpNav.Contracts' and '$(MSBuildProjectName)' != 'Pmad.CSharpNav.Domain.Tests'">
+  <ItemGroup Condition="'$(MSBuildProjectName)' != 'Pmad.CSharpNav.Domain' and '$(MSBuildProjectName)' != 'Pmad.CSharpNav.Contracts' and '$(MSBuildProjectName)' != 'Pmad.CSharpNav.Application' and '$(MSBuildProjectName)' != 'Pmad.CSharpNav.Cli' and '$(MSBuildProjectName)' != 'Pmad.CSharpNav.Domain.Tests' and '$(MSBuildProjectName)' != 'Pmad.CSharpNav.Application.Tests'">
     <PackageReference Include="Microsoft.Build.Framework" Version="17.11.48" ExcludeAssets="runtime" PrivateAssets="all" />
   </ItemGroup>
 

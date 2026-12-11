@@ -53,7 +53,7 @@ public sealed class RoslynWorkspaceSnapshot : IWorkspaceSnapshot
 
     public Task<Compilation?> GetCompilationAsync(ProjectId projectId, CancellationToken ct = default)
     {
-        return _compilationCache.GetOrAdd(
+        var task = _compilationCache.GetOrAdd(
             projectId,
             async id =>
             {
@@ -82,6 +82,8 @@ public sealed class RoslynWorkspaceSnapshot : IWorkspaceSnapshot
                     throw;
                 }
             });
+
+        return ct.CanBeCanceled ? task.WaitAsync(ct) : task;
     }
 
     public DocumentId? FindDocumentId(string filePath)

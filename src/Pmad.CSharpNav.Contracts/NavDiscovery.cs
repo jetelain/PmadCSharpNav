@@ -52,9 +52,9 @@ public static class NavDiscovery
         }
 
         var xdgStateHome = Environment.GetEnvironmentVariable("XDG_STATE_HOME");
-        if (!string.IsNullOrWhiteSpace(xdgStateHome))
+        if (TryNormalizeRootedPath(xdgStateHome, out var normalizedStateHome))
         {
-            return Path.Combine(Path.GetFullPath(xdgStateHome.Trim()), "PmadCSharpNav");
+            return Path.Combine(normalizedStateHome, "PmadCSharpNav");
         }
 
         var home = Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
@@ -66,7 +66,32 @@ public static class NavDiscovery
         return Path.Combine(Path.GetTempPath(), $"PmadCSharpNav-{SanitizeUserName(Environment.UserName)}");
     }
 
-    private static string EnsureWritableDirectory(string preferredDir, string fallbackSubfolder)
+    private static bool TryNormalizeRootedPath(string? rawPath, out string fullPath)
+    {
+        fullPath = string.Empty;
+        if (string.IsNullOrWhiteSpace(rawPath))
+        {
+            return false;
+        }
+
+        var trimmed = rawPath.Trim();
+        try
+        {
+            if (!Path.IsPathRooted(trimmed))
+            {
+                return false;
+            }
+
+            fullPath = Path.GetFullPath(trimmed);
+            return true;
+        }
+        catch (Exception ex) when (ex is ArgumentException or NotSupportedException or PathTooLongException)
+        {
+            return false;
+        }
+    }
+
+    private static string EnsureWritableDirectory(string preferredDir, string fallbackSubfolder, bool restrictUnixPermissions = false)
     {
         var cacheKey = (preferredDir, fallbackSubfolder);
         if (s_writableDirectoryCache.TryGetValue(cacheKey, out var cachedDir) && Directory.Exists(cachedDir))
@@ -77,6 +102,10 @@ public static class NavDiscovery
         string resolved;
         if (TryProbeWritableDirectory(preferredDir))
         {
+            if (restrictUnixPermissions)
+            {
+                TryRestrictUnixDirectoryPermissions(preferredDir);
+            }
             resolved = preferredDir;
         }
         else
@@ -88,11 +117,10 @@ public static class NavDiscovery
         return resolved;
     }
 
-    private static bool TryProbeWritableDirectory(string dir)
+    private static bool TryProbeExistingWritableDirectory(string dir)
     {
         try
         {
-            Directory.CreateDirectory(dir);
             var probePath = Path.Combine(dir, $".write-probe-{Environment.ProcessId}-{Guid.NewGuid():N}");
             using (File.Create(probePath, 1, FileOptions.DeleteOnClose))
             {
@@ -105,16 +133,53 @@ public static class NavDiscovery
         }
     }
 
+    private static bool TryProbeWritableDirectory(string dir)
+    {
+        try
+        {
+            Directory.CreateDirectory(dir);
+            return TryProbeExistingWritableDirectory(dir);
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            return false;
+        }
+    }
+
+    private static bool CanCreateDirectoryWithoutFallback(string targetDir)
+    {
+        try
+        {
+            var current = Path.GetFullPath(targetDir);
+            while (!string.IsNullOrEmpty(current))
+            {
+                if (Directory.Exists(current))
+                {
+                    return TryProbeExistingWritableDirectory(current);
+                }
+
+                current = Path.GetDirectoryName(current);
+            }
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or ArgumentException or NotSupportedException or PathTooLongException)
+        {
+        }
+
+        return false;
+    }
+
     private static string ResolveFallbackWritableDirectory(string fallbackSubfolder)
     {
         if (!OperatingSystem.IsWindows())
         {
             var xdgRuntimeDir = Environment.GetEnvironmentVariable("XDG_RUNTIME_DIR");
-            if (!string.IsNullOrWhiteSpace(xdgRuntimeDir))
+            if (TryNormalizeRootedPath(xdgRuntimeDir, out var normalizedRuntimeDir))
             {
-                var runtimeRoot = Path.Combine(Path.GetFullPath(xdgRuntimeDir.Trim()), "PmadCSharpNav");
+                var runtimeRoot = Path.Combine(normalizedRuntimeDir, "PmadCSharpNav");
                 var runtimeSubdir = Path.Combine(runtimeRoot, fallbackSubfolder);
-                if (TryProbeWritableDirectory(runtimeSubdir))
+                if (!IsSymlinkOrReparsePoint(runtimeRoot) &&
+                    !IsSymlinkOrReparsePoint(runtimeSubdir) &&
+                    TryProbeWritableDirectory(runtimeSubdir))
                 {
                     TryRestrictUnixDirectoryPermissions(runtimeRoot);
                     TryRestrictUnixDirectoryPermissions(runtimeSubdir);
@@ -129,24 +194,61 @@ public static class NavDiscovery
         var fallbackRoot = Path.Combine(Path.GetTempPath(), rootName);
         if (!OperatingSystem.IsWindows() && Directory.Exists(fallbackRoot))
         {
-            try
+            if (IsSymlinkOrReparsePoint(fallbackRoot))
             {
-                if (new DirectoryInfo(fallbackRoot).LinkTarget != null)
-                {
-                    fallbackRoot = Path.Combine(Path.GetTempPath(), $"{rootName}-{Environment.ProcessId}");
-                }
-            }
-            catch
-            {
-                // Ignore link inspection failure
+                throw new UnauthorizedAccessException(
+                    $"Refusing to use symlinked temporary state directory '{fallbackRoot}'.");
             }
         }
 
         var fallback = Path.Combine(fallbackRoot, fallbackSubfolder);
+        if (!OperatingSystem.IsWindows() && Directory.Exists(fallback) && IsSymlinkOrReparsePoint(fallback))
+        {
+            throw new UnauthorizedAccessException(
+                $"Refusing to use symlinked temporary state directory '{fallback}'.");
+        }
+
         Directory.CreateDirectory(fallback);
-        TryRestrictUnixDirectoryPermissions(fallbackRoot);
-        TryRestrictUnixDirectoryPermissions(fallback);
+        if (!OperatingSystem.IsWindows())
+        {
+            EnsurePrivateUnixDirectory(fallbackRoot);
+            EnsurePrivateUnixDirectory(fallback);
+        }
         return fallback;
+    }
+
+    private static bool IsSymlinkOrReparsePoint(string path)
+    {
+        try
+        {
+            if (!Directory.Exists(path))
+            {
+                return false;
+            }
+
+            var info = new DirectoryInfo(path);
+            return info.LinkTarget != null || (info.Attributes & FileAttributes.ReparsePoint) != 0;
+        }
+        catch
+        {
+            return true;
+        }
+    }
+
+    private static void EnsurePrivateUnixDirectory(string directory)
+    {
+        if (OperatingSystem.IsWindows())
+        {
+            return;
+        }
+
+        if (IsSymlinkOrReparsePoint(directory))
+        {
+            throw new UnauthorizedAccessException($"Refusing to use symlinked directory '{directory}'.");
+        }
+
+        // File.SetUnixFileMode fails with UnauthorizedAccessException/IOException if owned by another user
+        File.SetUnixFileMode(directory, UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute);
     }
 
     private static void TryRestrictUnixDirectoryPermissions(string directory)
@@ -158,7 +260,10 @@ public static class NavDiscovery
 
         try
         {
-            File.SetUnixFileMode(directory, UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute);
+            if (!IsSymlinkOrReparsePoint(directory))
+            {
+                File.SetUnixFileMode(directory, UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute);
+            }
         }
         catch
         {
@@ -184,26 +289,108 @@ public static class NavDiscovery
     public static string GetServersDirectory()
     {
         var serversDir = Path.Combine(GetBaseDataDirectory(), "servers");
-        return EnsureWritableDirectory(serversDir, "servers");
+        return EnsureWritableDirectory(serversDir, "servers", restrictUnixPermissions: true);
     }
 
     public static string GetLogsDirectory()
     {
         var logsDir = Path.Combine(GetBaseDataDirectory(), "logs");
-        return EnsureWritableDirectory(logsDir, "logs");
+        return EnsureWritableDirectory(logsDir, "logs", restrictUnixPermissions: true);
     }
 
     public static string GetPackagesDirectoryPath()
     {
         var envOverride = Environment.GetEnvironmentVariable("CSNAV_PACKAGES_DIR");
-        return !string.IsNullOrWhiteSpace(envOverride)
-            ? Path.GetFullPath(envOverride.Trim())
-            : Path.Combine(GetBaseDataDirectory(), "packages");
+        if (!string.IsNullOrWhiteSpace(envOverride))
+        {
+            try
+            {
+                return Path.GetFullPath(envOverride.Trim());
+            }
+            catch (Exception ex) when (ex is ArgumentException or NotSupportedException or PathTooLongException)
+            {
+                // Fall back to default data directory when override is syntactically invalid
+            }
+        }
+
+        return Path.Combine(GetBaseDataDirectory(), "packages");
     }
 
     public static string GetPackagesDirectory()
     {
         return EnsureWritableDirectory(GetPackagesDirectoryPath(), "packages");
+    }
+
+    public static IReadOnlyList<string> GetCandidatePackagesDirectories()
+    {
+        var list = new List<string>();
+        var comparer = OperatingSystem.IsWindows() ? StringComparer.OrdinalIgnoreCase : StringComparer.Ordinal;
+        var seen = new HashSet<string>(comparer);
+
+        void AddCandidate(string path)
+        {
+            try
+            {
+                var full = Path.GetFullPath(path);
+                if (seen.Add(full))
+                {
+                    list.Add(full);
+                }
+            }
+            catch
+            {
+            }
+        }
+
+        AddCandidate(GetPackagesDirectoryPath());
+
+        if (!OperatingSystem.IsWindows())
+        {
+            var xdgRuntimeDir = Environment.GetEnvironmentVariable("XDG_RUNTIME_DIR");
+            if (TryNormalizeRootedPath(xdgRuntimeDir, out var normalizedRuntimeDir))
+            {
+                AddCandidate(Path.Combine(normalizedRuntimeDir, "PmadCSharpNav", "packages"));
+            }
+        }
+
+        var rootName = OperatingSystem.IsWindows()
+            ? "PmadCSharpNav"
+            : $"PmadCSharpNav-{SanitizeUserName(Environment.UserName)}";
+        AddCandidate(Path.Combine(Path.GetTempPath(), rootName, "packages"));
+
+        return list;
+    }
+
+    public static string? FindExistingPackagesDirectory()
+    {
+        var candidates = GetCandidatePackagesDirectories();
+        if (candidates.Count == 0)
+        {
+            return null;
+        }
+
+        var preferred = candidates[0];
+        if (Directory.Exists(preferred))
+        {
+            if (TryProbeExistingWritableDirectory(preferred))
+            {
+                return preferred;
+            }
+        }
+        else if (CanCreateDirectoryWithoutFallback(preferred))
+        {
+            return null;
+        }
+
+        foreach (var dir in candidates.Skip(1))
+        {
+            if (Directory.Exists(dir))
+            {
+                return dir;
+            }
+        }
+
+        return null;
     }
 
     public static string GetDiscoveryFilePath(string solutionPath)

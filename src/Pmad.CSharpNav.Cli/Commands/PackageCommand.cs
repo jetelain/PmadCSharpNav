@@ -55,7 +55,24 @@ public static class PackageCommand
             var format = parseResult.GetValue(globals.FormatOption) ?? GlobalOptions.GetDefaultFormat();
             var noColor = parseResult.GetValue(globals.NoColorOption);
             var useColor = ConsoleColorizer.ShouldUseColor(noColor);
-            var theme = useColor ? ColorTheme.Default : ColorTheme.None;
+            var errorTheme = ConsoleColorizer.ShouldUseErrorColor(noColor) ? ColorTheme.Default : ColorTheme.None;
+
+            if (string.IsNullOrWhiteSpace(query))
+            {
+                await OutputFormatter.WriteLocalErrorAsync("INVALID_REQUEST", "Package search query must not be empty.", format, errorTheme);
+                return 1;
+            }
+
+            var normalizedSortBy = sortBy.Trim().ToLowerInvariant();
+            if (normalizedSortBy is not ("relevance" or "downloads" or "name"))
+            {
+                await OutputFormatter.WriteLocalErrorAsync(
+                    "INVALID_REQUEST",
+                    $"Invalid --sort-by value '{sortBy}'. Expected 'relevance', 'downloads', or 'name'.",
+                    format,
+                    errorTheme);
+                return 1;
+            }
 
             try
             {
@@ -68,15 +85,19 @@ public static class PackageCommand
                     solutionPath = NavConstants.StandaloneSolutionSentinel;
                 }
 
+                var effectiveWorkingDir = !NavDiscovery.IsStandalone(candidatePath)
+                    ? Path.GetDirectoryName(candidatePath) ?? Directory.GetCurrentDirectory()
+                    : Directory.GetCurrentDirectory();
+
                 var req = new PackageSearchRequest(
                     Query: query,
                     Prerelease: prerelease,
                     ExactMatch: exactMatch,
-                    SortBy: sortBy,
+                    SortBy: normalizedSortBy,
                     Limit: limit,
                     Offset: offset,
                     NuGetSource: nugetSource,
-                    WorkingDirectory: Directory.GetCurrentDirectory());
+                    WorkingDirectory: effectiveWorkingDir);
 
                 var response = await client.PostAsync<PackageSearchRequest, PackageSearchResponse>(
                     solutionPath, "/api/packages/search", req, ct);
@@ -86,12 +107,12 @@ public static class PackageCommand
             }
             catch (NavClientException ex)
             {
-                await OutputFormatter.WriteNavClientErrorAsync(ex, format, theme);
+                await OutputFormatter.WriteNavClientErrorAsync(ex, format, errorTheme);
                 return 1;
             }
             catch (Exception ex)
             {
-                await OutputFormatter.WriteExceptionErrorAsync(ex, format, theme);
+                await OutputFormatter.WriteExceptionErrorAsync(ex, format, errorTheme);
                 return 1;
             }
         });
@@ -119,17 +140,25 @@ public static class PackageCommand
             var specifiedSolution = parseResult.GetValue(globals.SolutionOption);
             var format = parseResult.GetValue(globals.FormatOption) ?? GlobalOptions.GetDefaultFormat();
             var noColor = parseResult.GetValue(globals.NoColorOption);
-            var useColor = ConsoleColorizer.ShouldUseColor(noColor);
-            var theme = useColor ? ColorTheme.Default : ColorTheme.None;
+            var errorTheme = ConsoleColorizer.ShouldUseErrorColor(noColor) ? ColorTheme.Default : ColorTheme.None;
+
+            if (string.IsNullOrWhiteSpace(package))
+            {
+                await OutputFormatter.WriteLocalErrorAsync("INVALID_PACKAGE_SPEC", "Package identifier must not be empty.", format, errorTheme);
+                return 1;
+            }
 
             try
             {
                 var solutionPath = NavDaemonClient.ResolveSolutionPath(specifiedSolution, allowStandalone: true);
+                var effectiveWorkingDir = !NavDiscovery.IsStandalone(solutionPath)
+                    ? Path.GetDirectoryName(solutionPath) ?? Directory.GetCurrentDirectory()
+                    : Directory.GetCurrentDirectory();
                 var req = new PackageReadmeRequest(
                     Package: package,
                     Version: packageVersion,
                     NuGetSource: nugetSource,
-                    WorkingDirectory: Directory.GetCurrentDirectory());
+                    WorkingDirectory: effectiveWorkingDir);
 
                 var response = await client.PostAsync<PackageReadmeRequest, PackageReadmeResponse>(
                     solutionPath, "/api/packages/readme", req, ct);
@@ -139,12 +168,12 @@ public static class PackageCommand
             }
             catch (NavClientException ex)
             {
-                await OutputFormatter.WriteNavClientErrorAsync(ex, format, theme);
+                await OutputFormatter.WriteNavClientErrorAsync(ex, format, errorTheme);
                 return 1;
             }
             catch (Exception ex)
             {
-                await OutputFormatter.WriteExceptionErrorAsync(ex, format, theme);
+                await OutputFormatter.WriteExceptionErrorAsync(ex, format, errorTheme);
                 return 1;
             }
         });
@@ -160,17 +189,18 @@ public static class PackageCommand
             var format = parseResult.GetValue(globals.FormatOption) ?? GlobalOptions.GetDefaultFormat();
             var noColor = parseResult.GetValue(globals.NoColorOption);
             var useColor = ConsoleColorizer.ShouldUseColor(noColor);
-            var theme = useColor ? ColorTheme.Default : ColorTheme.None;
+            var errorTheme = ConsoleColorizer.ShouldUseErrorColor(noColor) ? ColorTheme.Default : ColorTheme.None;
 
             try
             {
-                var result = CleanPackagesCache(NavDiscovery.GetPackagesDirectoryPath());
+                var targetDir = NavDiscovery.FindExistingPackagesDirectory() ?? NavDiscovery.GetPackagesDirectoryPath();
+                var result = CleanPackagesCache(targetDir);
                 Console.WriteLine(OutputFormatter.FormatPackageClean(result, format, useColor: useColor));
                 return 0;
             }
             catch (Exception ex)
             {
-                await OutputFormatter.WriteLocalErrorAsync("CLEAN_FAILED", ex.Message, format, theme);
+                await OutputFormatter.WriteLocalErrorAsync("CLEAN_FAILED", ex.Message, format, errorTheme);
                 return 1;
             }
         });
@@ -185,6 +215,11 @@ public static class PackageCommand
             return new PackageCleanResponse(packagesDir, 0, 0, 0);
         }
 
+        if (IsReparsePointOrSymlink(packagesDir))
+        {
+            return new PackageCleanResponse(packagesDir, 0, 0, 1);
+        }
+
         int removedPackages = 0;
         long reclaimedBytes = 0;
         int skippedFiles = 0;
@@ -192,10 +227,23 @@ public static class PackageCommand
         var rootDirs = TryGetDirectories(packagesDir, out var rootDirEnumSkipped);
         foreach (var entryDir in rootDirs)
         {
-            var dirName = Path.GetFileName(entryDir);
-            if (dirName.Contains(".staging.", StringComparison.OrdinalIgnoreCase) ||
-                dirName.Contains(".trash.", StringComparison.OrdinalIgnoreCase))
+            if (IsReparsePointOrSymlink(entryDir))
             {
+                TryDeleteReparsePointOnly(entryDir, ref skippedFiles);
+                continue;
+            }
+
+            var dirName = Path.GetFileName(entryDir);
+            if (TryExtractStagingOrTrashPrefix(dirName, out var lockPrefix))
+            {
+                var lockPath = Path.Combine(packagesDir, $"{lockPrefix}.lock");
+                using var stagingLock = TryAcquireNonBlockingLock(lockPath, out var lockBusy);
+                if (lockBusy)
+                {
+                    skippedFiles++;
+                    continue;
+                }
+
                 var (bytes, skipped, _) = DeleteDirectoryBestEffort(entryDir);
                 reclaimedBytes += bytes;
                 skippedFiles += skipped;
@@ -209,6 +257,23 @@ public static class PackageCommand
                 var anyVersionSkipped = verEnumSkipped > 0;
                 foreach (var verDir in versionDirs)
                 {
+                    if (IsReparsePointOrSymlink(verDir))
+                    {
+                        TryDeleteReparsePointOnly(verDir, ref skippedFiles);
+                        continue;
+                    }
+
+                    var verLockPath = Path.Combine(
+                        packagesDir,
+                        $"{dirName.ToLowerInvariant()}.{Path.GetFileName(verDir).ToLowerInvariant()}.lock");
+                    using var verLock = TryAcquireNonBlockingLock(verLockPath, out var verLockBusy);
+                    if (verLockBusy)
+                    {
+                        anyVersionSkipped = true;
+                        skippedFiles++;
+                        continue;
+                    }
+
                     var (bytes, skipped, hadFiles) = DeleteDirectoryBestEffort(verDir);
                     reclaimedBytes += bytes;
                     skippedFiles += skipped;
@@ -267,6 +332,88 @@ public static class PackageCommand
             RemovedPackages: removedPackages,
             ReclaimedBytes: reclaimedBytes,
             SkippedFiles: skippedFiles);
+    }
+
+    private static bool TryExtractStagingOrTrashPrefix(string dirName, out string prefix)
+    {
+        var stagingIdx = dirName.IndexOf(".staging.", StringComparison.OrdinalIgnoreCase);
+        if (stagingIdx > 0)
+        {
+            prefix = dirName[..stagingIdx].ToLowerInvariant();
+            return true;
+        }
+
+        var trashIdx = dirName.IndexOf(".trash.", StringComparison.OrdinalIgnoreCase);
+        if (trashIdx > 0)
+        {
+            prefix = dirName[..trashIdx].ToLowerInvariant();
+            return true;
+        }
+
+        prefix = string.Empty;
+        return false;
+    }
+
+    private static FileStream? TryAcquireNonBlockingLock(string lockPath, out bool isBusy)
+    {
+        isBusy = false;
+        if (!File.Exists(lockPath))
+        {
+            return null;
+        }
+
+        try
+        {
+            return new FileStream(
+                lockPath,
+                FileMode.Open,
+                FileAccess.ReadWrite,
+                FileShare.None,
+                bufferSize: 1,
+                FileOptions.None);
+        }
+        catch (FileNotFoundException)
+        {
+            return null;
+        }
+        catch (IOException)
+        {
+            isBusy = true;
+            return null;
+        }
+        catch (UnauthorizedAccessException)
+        {
+            isBusy = true;
+            return null;
+        }
+    }
+
+    private static bool IsReparsePointOrSymlink(string dirPath)
+    {
+        try
+        {
+            var info = new DirectoryInfo(dirPath);
+            return info.LinkTarget != null || (info.Attributes & FileAttributes.ReparsePoint) != 0;
+        }
+        catch
+        {
+            return true;
+        }
+    }
+
+    private static void TryDeleteReparsePointOnly(string linkPath, ref int skippedFiles)
+    {
+        try
+        {
+            Directory.Delete(linkPath, recursive: false);
+        }
+        catch (DirectoryNotFoundException)
+        {
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            skippedFiles++;
+        }
     }
 
     private static string[] TryGetDirectories(string dirPath, out int skipped)
@@ -352,6 +499,13 @@ public static class PackageCommand
             return (0, 0, false);
         }
 
+        if (IsReparsePointOrSymlink(dirPath))
+        {
+            int linkSkipped = 0;
+            TryDeleteReparsePointOnly(dirPath, ref linkSkipped);
+            return (0, linkSkipped, false);
+        }
+
         long reclaimed = 0;
         int skipped = 0;
         bool hadFiles = false;
@@ -359,6 +513,12 @@ public static class PackageCommand
         var subDirs = TryGetDirectories(dirPath, out var enumSkipped);
         foreach (var subDir in subDirs)
         {
+            if (IsReparsePointOrSymlink(subDir))
+            {
+                TryDeleteReparsePointOnly(subDir, ref skipped);
+                continue;
+            }
+
             var (subBytes, subSkipped, subHadFiles) = DeleteDirectoryBestEffort(subDir);
             reclaimed += subBytes;
             skipped += subSkipped;

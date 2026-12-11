@@ -50,32 +50,39 @@ public static class DecompileCommand
             var format = parseResult.GetValue(globals.FormatOption) ?? GlobalOptions.GetDefaultFormat();
             var noColor = parseResult.GetValue(globals.NoColorOption);
             var useColor = ConsoleColorizer.ShouldUseColor(noColor);
-            var theme = useColor ? ColorTheme.Default : ColorTheme.None;
+            var errorTheme = ConsoleColorizer.ShouldUseErrorColor(noColor) ? ColorTheme.Default : ColorTheme.None;
 
             var hasPackage = !string.IsNullOrWhiteSpace(package);
             if (!hasPackage && (!string.IsNullOrWhiteSpace(packageVersion) || !string.IsNullOrWhiteSpace(nugetSource)))
             {
-                await OutputFormatter.WriteLocalErrorAsync("INVALID_REQUEST", "--package-version and --nuget-source require --package.", format, theme);
+                await OutputFormatter.WriteLocalErrorAsync("INVALID_REQUEST", "--package-version and --nuget-source require --package.", format, errorTheme);
                 return 1;
             }
 
             if (hasPackage && string.IsNullOrWhiteSpace(type) && string.IsNullOrWhiteSpace(symbol))
             {
-                await OutputFormatter.WriteLocalErrorAsync("INVALID_REQUEST", "Either --type or --symbol must be specified when using --package.", format, theme);
+                await OutputFormatter.WriteLocalErrorAsync("INVALID_REQUEST", "Either --type or --symbol must be specified when using --package.", format, errorTheme);
                 return 1;
             }
 
             if (hasPackage && !string.IsNullOrWhiteSpace(file))
             {
-                await OutputFormatter.WriteLocalErrorAsync("INVALID_REQUEST", "--package cannot be combined with --file.", format, theme);
+                await OutputFormatter.WriteLocalErrorAsync("INVALID_REQUEST", "--package cannot be combined with --file.", format, errorTheme);
+                return 1;
+            }
+
+            if (hasPackage && (line.HasValue || col.HasValue))
+            {
+                await OutputFormatter.WriteLocalErrorAsync("INVALID_REQUEST", "--package cannot be combined with --line or --column.", format, errorTheme);
                 return 1;
             }
 
             if (!hasPackage &&
-                string.IsNullOrWhiteSpace(assembly) && string.IsNullOrWhiteSpace(type) &&
-                string.IsNullOrWhiteSpace(symbol) && string.IsNullOrWhiteSpace(file))
+                string.IsNullOrWhiteSpace(type) &&
+                string.IsNullOrWhiteSpace(symbol) &&
+                string.IsNullOrWhiteSpace(file))
             {
-                await OutputFormatter.WriteLocalErrorAsync("INVALID_REQUEST", "Target must be specified via --type/--assembly, --symbol, --file, or --package with --type/--symbol.", format, theme);
+                await OutputFormatter.WriteLocalErrorAsync("INVALID_REQUEST", "Target must be specified via --type, --symbol, or --file (with optional --assembly), or --package with --type/--symbol.", format, errorTheme);
                 return 1;
             }
 
@@ -83,18 +90,21 @@ public static class DecompileCommand
             {
                 var allowStandalone = hasPackage || string.IsNullOrWhiteSpace(file);
                 var solutionPath = NavDaemonClient.ResolveSolutionPath(specifiedSolution, allowStandalone: allowStandalone);
+                var effectiveWorkingDir = !NavDiscovery.IsStandalone(solutionPath)
+                    ? Path.GetDirectoryName(solutionPath) ?? Directory.GetCurrentDirectory()
+                    : Directory.GetCurrentDirectory();
                 var req = new DecompileRequest(
                     Assembly: assembly,
                     Type: type,
                     Member: member,
                     Symbol: symbol,
-                    File: file != null ? Path.GetFullPath(file) : null,
+                    File: !string.IsNullOrWhiteSpace(file) ? Path.GetFullPath(file) : null,
                     Line: line,
                     Column: col,
                     Framework: framework,
                     Package: package,
                     NuGetSource: nugetSource,
-                    WorkingDirectory: Directory.GetCurrentDirectory(),
+                    WorkingDirectory: effectiveWorkingDir,
                     PackageVersion: packageVersion);
 
                 var response = await client.PostAsync<DecompileRequest, DecompileResponse>(
@@ -106,12 +116,12 @@ public static class DecompileCommand
             }
             catch (NavClientException ex)
             {
-                await OutputFormatter.WriteNavClientErrorAsync(ex, format, theme);
+                await OutputFormatter.WriteNavClientErrorAsync(ex, format, errorTheme);
                 return 1;
             }
             catch (Exception ex)
             {
-                await OutputFormatter.WriteExceptionErrorAsync(ex, format, theme);
+                await OutputFormatter.WriteExceptionErrorAsync(ex, format, errorTheme);
                 return 1;
             }
         });

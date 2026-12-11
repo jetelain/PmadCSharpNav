@@ -26,9 +26,32 @@ internal sealed record WorkspaceProjectMetadata(
 /// </summary>
 internal static partial class WorkspaceProjectInspector
 {
+    private const int MaxImportDepth = 32;
+
     private static readonly StringComparer s_pathComparer = OperatingSystem.IsWindows()
         ? StringComparer.OrdinalIgnoreCase
         : StringComparer.Ordinal;
+
+    private sealed class OutputPathAnchors
+    {
+        public string? BaseIntermediateOutputPath { get; set; }
+        public string? UseArtifactsAnchorDir { get; set; }
+        public string? ArtifactsPathAnchorDir { get; set; }
+    }
+
+    private sealed class PackageRefEqualityComparer : IEqualityComparer<(string PackageId, string? Version, string SourceFile)>
+    {
+        public bool Equals((string PackageId, string? Version, string SourceFile) x, (string PackageId, string? Version, string SourceFile) y) =>
+            string.Equals(x.PackageId, y.PackageId, StringComparison.OrdinalIgnoreCase) &&
+            string.Equals(x.Version, y.Version, StringComparison.OrdinalIgnoreCase) &&
+            s_pathComparer.Equals(x.SourceFile, y.SourceFile);
+
+        public int GetHashCode((string PackageId, string? Version, string SourceFile) obj) =>
+            HashCode.Combine(
+                StringComparer.OrdinalIgnoreCase.GetHashCode(obj.PackageId),
+                obj.Version != null ? StringComparer.OrdinalIgnoreCase.GetHashCode(obj.Version) : 0,
+                s_pathComparer.GetHashCode(obj.SourceFile));
+    }
 
     [GeneratedRegex(@"Project\(""[^""]*""\)\s*=\s*""[^""]*""\s*,\s*""([^""]+\.csproj)""", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant)]
     private static partial Regex SlnProjectRegex();
@@ -36,14 +59,17 @@ internal static partial class WorkspaceProjectInspector
     [GeneratedRegex(@"\$\(([A-Za-z0-9_.-]+)\)")]
     private static partial Regex MsBuildPropertyRegex();
 
-    [GeneratedRegex(@"GetPathOfFileAbove\(\s*(?:['""]([^'""]+)['""]|(\$\(MSBuildThisFile\)|\$\(MSBuildThisFileName\)\$\(MSBuildThisFileExtension\)))", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant)]
+    [GeneratedRegex(@"\$\(\[MSBuild\]::GetPathOfFileAbove\(\s*(?:['""]([^'""]+)['""]|(\$\(MSBuildThisFile\)|\$\(MSBuildThisFileName\)\$\(MSBuildThisFileExtension\)))(?:\s*,\s*['""]?((?:[^'""()]|\$\([^)]*\))*)['""]?)?\s*\)\)", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant)]
     private static partial Regex GetPathOfFileAboveRegex();
+
+    [GeneratedRegex(@"\$\(\[MSBuild\]::GetDirectoryNameOfFileAbove\(\s*['""]?((?:[^'""(),]|\$\([^)]*\))*)['""]?\s*,\s*['""]?((?:[^'""()]|\$\([^)]*\))*)['""]?\s*\)\)", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant)]
+    private static partial Regex GetDirectoryNameOfFileAboveRegex();
 
     [GeneratedRegex(@"^\s*'([^']*)'\s*(==|!=)\s*'([^']*)'\s*$", RegexOptions.CultureInvariant)]
     private static partial Regex MsBuildQuotedConditionRegex();
 
-    [GeneratedRegex(@"^\s*'?([^'=!<>\s]+)'?\s*(==|!=)\s*'?([^'=!<>\s]+)'?\s*$", RegexOptions.CultureInvariant)]
-    private static partial Regex MsBuildSimpleEqualityRegex();
+    [GeneratedRegex(@"^\s*(?:'([^']*)'|([^=!<>\s']*))\s*(==|!=)\s*(?:'([^']*)'|([^=!<>\s']*))\s*$", RegexOptions.CultureInvariant)]
+    private static partial Regex MsBuildEqualityConditionRegex();
 
     private enum MsBuildParseMode
     {
@@ -70,6 +96,7 @@ internal static partial class WorkspaceProjectInspector
         var lockFilePaths = new List<string>();
         var seenLockPaths = new HashSet<string>(s_pathComparer);
         var xmlCache = new Dictionary<string, XDocument?>(s_pathComparer);
+        var dirFileCache = new Dictionary<string, string[]?>(s_pathComparer);
 
         string? solutionDirProp = null;
         if (!string.IsNullOrWhiteSpace(solutionPath) && !NavDiscovery.IsStandalone(solutionPath))
@@ -92,67 +119,125 @@ internal static partial class WorkspaceProjectInspector
             }
 
             var projName = Path.GetFileNameWithoutExtension(projFile);
+            var projDirWithSep = projDir.EndsWith(Path.DirectorySeparatorChar)
+                ? projDir
+                : projDir + Path.DirectorySeparatorChar;
             var props = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase)
             {
                 ["MSBuildProjectDirectory"] = projDir,
                 ["MSBuildProjectName"] = projName,
-                ["MSBuildProjectFile"] = Path.GetFileName(projFile)
+                ["MSBuildProjectFile"] = Path.GetFileName(projFile),
+                ["MSBuildProjectExtension"] = Path.GetExtension(projFile),
+                ["ProjectDir"] = projDirWithSep,
+                ["Configuration"] = "Debug",
+                ["OS"] = OperatingSystem.IsWindows() ? "Windows_NT" : "Unix"
             };
             if (solutionDirProp != null)
             {
                 props["SolutionDir"] = solutionDirProp;
             }
 
-            var localCentralVersions = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
-            var projectPackages = new Dictionary<string, (string? Version, string? VersionOverride, string SourceFile)>(StringComparer.OrdinalIgnoreCase);
-            var globalPackages = new Dictionary<string, (string? Version, string SourceFile)>(StringComparer.OrdinalIgnoreCase);
+            var anchors = new OutputPathAnchors();
+            var emptyLocalCentral = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+            var emptyProjPkgs = new Dictionary<string, (string? Version, string? VersionOverride, string SourceFile)>(StringComparer.OrdinalIgnoreCase);
+            var emptyGlobalPkgs = new Dictionary<string, (string? Version, string SourceFile)>(StringComparer.OrdinalIgnoreCase);
             var declaredTfms = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-            string? baseIntermediateOutputPath = null;
-            string? artifactsAnchorDir = null;
 
-            // 1. Collect Directory.Build.props from root down to project directory
-            var buildPropsChain = FindPropsChain(projDir, "Directory.Build.props", xmlCache);
-            var visitedBuild = new HashSet<string>(s_pathComparer);
+            // 1. Pass 1: properties and imports in MSBuild evaluation order:
+            //    Directory.Build.props chain -> .csproj -> Directory.Packages.props chain
+            var buildPropsChain = FindPropsChain(projDir, "Directory.Build.props", xmlCache, dirFileCache, props);
+            var activeBuildPropsChain = new List<string>(buildPropsChain.Count);
+            var visitedBuildProps = new HashSet<string>(s_pathComparer);
             foreach (var propsFile in buildPropsChain)
             {
+                if (IsPropFalse(props, "ImportDirectoryBuildProps"))
+                {
+                    break;
+                }
+
+                activeBuildPropsChain.Add(propsFile);
                 ParseMsBuildFile(
-                    propsFile, props, localCentralVersions, projectPackages, globalPackages, declaredTfms,
-                    visitedBuild, xmlCache, ref baseIntermediateOutputPath, ref artifactsAnchorDir, MsBuildParseMode.Full);
+                    propsFile, props, emptyLocalCentral, emptyProjPkgs, emptyGlobalPkgs, declaredTfms,
+                    visitedBuildProps, xmlCache, dirFileCache, anchors, MsBuildParseMode.PropertiesAndImportsOnly);
             }
 
-            // 2. Evaluate .csproj properties & imports first so Directory.Packages.props conditions see them
             var visitedProjProps = new HashSet<string>(s_pathComparer);
             ParseMsBuildFile(
-                projFile, props, localCentralVersions, projectPackages, globalPackages, declaredTfms,
-                visitedProjProps, xmlCache, ref baseIntermediateOutputPath, ref artifactsAnchorDir, MsBuildParseMode.PropertiesAndImportsOnly);
+                projFile, props, emptyLocalCentral, emptyProjPkgs, emptyGlobalPkgs, declaredTfms,
+                visitedProjProps, xmlCache, dirFileCache, anchors, MsBuildParseMode.PropertiesAndImportsOnly);
 
-            // 3. Collect Directory.Packages.props from root down to project directory
-            var packagesPropsChain = FindPropsChain(projDir, "Directory.Packages.props", xmlCache);
-            var visitedPkgProps = new HashSet<string>(s_pathComparer);
-            foreach (var propsFile in packagesPropsChain)
+            var explicitProjectCpmOptOut = IsPropFalse(props, "ManagePackageVersionsCentrally");
+
+            var activePackagesPropsChain = new List<string>();
+            if (!IsPropFalse(props, "ImportDirectoryPackagesProps"))
             {
-                ParseMsBuildFile(
-                    propsFile, props, localCentralVersions, projectPackages, globalPackages, declaredTfms,
-                    visitedPkgProps, xmlCache, ref baseIntermediateOutputPath, ref artifactsAnchorDir, MsBuildParseMode.Full);
+                var packagesPropsChain = FindPropsChain(projDir, "Directory.Packages.props", xmlCache, dirFileCache, props);
+                var visitedPkgProps = new HashSet<string>(s_pathComparer);
+                foreach (var propsFile in packagesPropsChain)
+                {
+                    if (IsPropFalse(props, "ImportDirectoryPackagesProps"))
+                    {
+                        break;
+                    }
+
+                    activePackagesPropsChain.Add(propsFile);
+                    ParseMsBuildFile(
+                        propsFile, props, emptyLocalCentral, emptyProjPkgs, emptyGlobalPkgs, declaredTfms,
+                        visitedPkgProps, xmlCache, dirFileCache, anchors, MsBuildParseMode.PropertiesAndImportsOnly);
+                }
             }
 
-            // 4. Parse .csproj items (and items from any imported files)
-            var visitedProjItems = new HashSet<string>(s_pathComparer);
-            ParseMsBuildFile(
-                projFile, props, localCentralVersions, projectPackages, globalPackages, declaredTfms,
-                visitedProjItems, xmlCache, ref baseIntermediateOutputPath, ref artifactsAnchorDir, MsBuildParseMode.ItemsOnly);
+            var cpmEnabled = !explicitProjectCpmOptOut && IsPropTrue(props, "ManagePackageVersionsCentrally");
 
-            var cpmEnabled = !props.TryGetValue("ManagePackageVersionsCentrally", out var cpmVal) ||
-                             !string.Equals(cpmVal.Trim(), "false", StringComparison.OrdinalIgnoreCase);
+            var projectTfms = CollectEffectiveTfms(props, seenTfms, tfms);
 
-            ApplyResolvedPackages(
-                cpmEnabled, props, localCentralVersions, projectPackages, globalPackages,
-                centralVersions, packageRefs);
+            // 2. Pass 2: evaluate items per effective TargetFramework so TFM-conditioned items see TargetFramework
+            var multiTargetPass = projectTfms.Count > 0 && !props.ContainsKey("TargetFramework");
+            IReadOnlyList<string?> evalTfms = multiTargetPass ? projectTfms : new string?[] { null };
+            var projectSeenPackages = new HashSet<(string PackageId, string? Version, string SourceFile)>(
+                new PackageRefEqualityComparer());
 
-            CollectEffectiveTfms(props, seenTfms, tfms);
+            foreach (var tfm in evalTfms)
+            {
+                var evalProps = multiTargetPass
+                    ? new Dictionary<string, string>(props, StringComparer.OrdinalIgnoreCase) { ["TargetFramework"] = tfm! }
+                    : props;
+                var evalDeclaredTfms = multiTargetPass
+                    ? new HashSet<string>(StringComparer.OrdinalIgnoreCase) { tfm! }
+                    : declaredTfms;
 
-            // 5. Check obj/project.assets.json (supporting BaseIntermediateOutputPath, MSBuildProjectExtensionsPath, and ArtifactsPath)
-            var assetsPath = ResolveAssetsFilePath(projDir, projName, props, baseIntermediateOutputPath, artifactsAnchorDir);
+                var localCentralVersions = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+                var projectPackages = new Dictionary<string, (string? Version, string? VersionOverride, string SourceFile)>(StringComparer.OrdinalIgnoreCase);
+                var globalPackages = new Dictionary<string, (string? Version, string SourceFile)>(StringComparer.OrdinalIgnoreCase);
+
+                var visitedBuildItems = new HashSet<string>(s_pathComparer);
+                foreach (var propsFile in activeBuildPropsChain)
+                {
+                    ParseMsBuildFile(
+                        propsFile, evalProps, localCentralVersions, projectPackages, globalPackages, evalDeclaredTfms,
+                        visitedBuildItems, xmlCache, dirFileCache, anchors: null, MsBuildParseMode.ItemsOnly);
+                }
+
+                var visitedPkgItems = new HashSet<string>(s_pathComparer);
+                foreach (var propsFile in activePackagesPropsChain)
+                {
+                    ParseMsBuildFile(
+                        propsFile, evalProps, localCentralVersions, projectPackages, globalPackages, evalDeclaredTfms,
+                        visitedPkgItems, xmlCache, dirFileCache, anchors: null, MsBuildParseMode.ItemsOnly);
+                }
+
+                var visitedProjItems = new HashSet<string>(s_pathComparer);
+                ParseMsBuildFile(
+                    projFile, evalProps, localCentralVersions, projectPackages, globalPackages, evalDeclaredTfms,
+                    visitedProjItems, xmlCache, dirFileCache, anchors: null, MsBuildParseMode.ItemsOnly);
+
+                ApplyResolvedPackages(
+                    cpmEnabled, evalProps, localCentralVersions, projectPackages, globalPackages,
+                    centralVersions, packageRefs, projectSeenPackages);
+            }
+
+            // 3. Check obj/project.assets.json (supporting BaseIntermediateOutputPath, MSBuildProjectExtensionsPath, and ArtifactsPath)
+            var assetsPath = ResolveAssetsFilePath(projDir, projName, props, anchors);
             if (File.Exists(assetsPath))
             {
                 if (seenAssetsPaths.Add(assetsPath))
@@ -176,7 +261,11 @@ internal static partial class WorkspaceProjectInspector
         // when no project files were found (e.g., standalone invocation inside a repo subdir).
         if (projectFiles.Count == 0 && !string.IsNullOrWhiteSpace(workspaceDirectory) && Directory.Exists(workspaceDirectory))
         {
-            var props = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+            var props = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase)
+            {
+                ["Configuration"] = "Debug",
+                ["OS"] = OperatingSystem.IsWindows() ? "Windows_NT" : "Unix"
+            };
             if (solutionDirProp != null)
             {
                 props["SolutionDir"] = solutionDirProp;
@@ -187,25 +276,36 @@ internal static partial class WorkspaceProjectInspector
             var declaredTfms = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
             var visitedBuild = new HashSet<string>(s_pathComparer);
             var visitedPkg = new HashSet<string>(s_pathComparer);
-            string? dummyInterm = null;
-            string? dummyAnchor = null;
+            var anchors = new OutputPathAnchors();
 
-            foreach (var file in FindPropsChain(workspaceDirectory, "Directory.Build.props", xmlCache))
+            foreach (var file in FindPropsChain(workspaceDirectory, "Directory.Build.props", xmlCache, dirFileCache, props))
             {
-                ParseMsBuildFile(file, props, localCentralVersions, projectPackages, globalPackages, declaredTfms, visitedBuild, xmlCache, ref dummyInterm, ref dummyAnchor, MsBuildParseMode.Full);
+                if (IsPropFalse(props, "ImportDirectoryBuildProps"))
+                {
+                    break;
+                }
+                ParseMsBuildFile(file, props, localCentralVersions, projectPackages, globalPackages, declaredTfms, visitedBuild, xmlCache, dirFileCache, anchors, MsBuildParseMode.Full);
             }
 
-            foreach (var file in FindPropsChain(workspaceDirectory, "Directory.Packages.props", xmlCache))
+            var explicitCpmOptOut = IsPropFalse(props, "ManagePackageVersionsCentrally");
+
+            if (!IsPropFalse(props, "ImportDirectoryPackagesProps"))
             {
-                ParseMsBuildFile(file, props, localCentralVersions, projectPackages, globalPackages, declaredTfms, visitedPkg, xmlCache, ref dummyInterm, ref dummyAnchor, MsBuildParseMode.Full);
+                foreach (var file in FindPropsChain(workspaceDirectory, "Directory.Packages.props", xmlCache, dirFileCache, props))
+                {
+                    if (IsPropFalse(props, "ImportDirectoryPackagesProps"))
+                    {
+                        break;
+                    }
+                    ParseMsBuildFile(file, props, localCentralVersions, projectPackages, globalPackages, declaredTfms, visitedPkg, xmlCache, dirFileCache, anchors, MsBuildParseMode.Full);
+                }
             }
 
-            var cpmEnabled = !props.TryGetValue("ManagePackageVersionsCentrally", out var cpmVal) ||
-                             !string.Equals(cpmVal.Trim(), "false", StringComparison.OrdinalIgnoreCase);
+            var cpmEnabled = !explicitCpmOptOut && IsPropTrue(props, "ManagePackageVersionsCentrally");
 
             ApplyResolvedPackages(
                 cpmEnabled, props, localCentralVersions, projectPackages, globalPackages,
-                centralVersions, packageRefs);
+                centralVersions, packageRefs, seenSet: null);
 
             CollectEffectiveTfms(props, seenTfms, tfms);
         }
@@ -213,6 +313,7 @@ internal static partial class WorkspaceProjectInspector
         var restoreDiagnostics = (msbuildDiagnostics ?? [])
             .Where(d => !string.IsNullOrWhiteSpace(d) &&
                         (d.Contains("NETSDK1004", StringComparison.OrdinalIgnoreCase) ||
+                         d.Contains("NETSDK1064", StringComparison.OrdinalIgnoreCase) ||
                          d.Contains("project.assets.json", StringComparison.OrdinalIgnoreCase)))
             .Distinct(StringComparer.Ordinal)
             .ToList();
@@ -235,6 +336,14 @@ internal static partial class WorkspaceProjectInspector
             PackagesLockFilePaths: lockFilePaths);
     }
 
+    private static bool IsPropTrue(Dictionary<string, string> props, string name) =>
+        props.TryGetValue(name, out var val) &&
+        string.Equals(val.Trim(), "true", StringComparison.OrdinalIgnoreCase);
+
+    private static bool IsPropFalse(Dictionary<string, string> props, string name) =>
+        props.TryGetValue(name, out var val) &&
+        string.Equals(val.Trim(), "false", StringComparison.OrdinalIgnoreCase);
+
     private static void ApplyResolvedPackages(
         bool cpmEnabled,
         Dictionary<string, string> props,
@@ -242,7 +351,8 @@ internal static partial class WorkspaceProjectInspector
         Dictionary<string, (string? Version, string? VersionOverride, string SourceFile)> projectPackages,
         Dictionary<string, (string? Version, string SourceFile)> globalPackages,
         Dictionary<string, string> centralVersions,
-        List<DeclaredPackageReference> packageRefs)
+        List<DeclaredPackageReference> packageRefs,
+        HashSet<(string PackageId, string? Version, string SourceFile)>? seenSet)
     {
         if (cpmEnabled)
         {
@@ -279,45 +389,59 @@ internal static partial class WorkspaceProjectInspector
                 expandedVer = ExpandAndValidateValue(centralVer, props);
             }
 
-            packageRefs.Add(new DeclaredPackageReference(kvp.Key, expandedVer, kvp.Value.SourceFile));
+            var key = (kvp.Key, expandedVer, kvp.Value.SourceFile);
+            if (seenSet == null || seenSet.Add(key))
+            {
+                packageRefs.Add(new DeclaredPackageReference(kvp.Key, expandedVer, kvp.Value.SourceFile));
+            }
         }
     }
 
-    private static void CollectEffectiveTfms(
+    private static List<string> CollectEffectiveTfms(
         Dictionary<string, string> props,
         HashSet<string> seenTfms,
         List<string> tfms)
     {
+        var projectTfms = new List<string>();
         var raw = props.TryGetValue("TargetFrameworks", out var multi) && !string.IsNullOrWhiteSpace(multi)
             ? multi
             : (props.TryGetValue("TargetFramework", out var single) ? single : null);
 
         if (string.IsNullOrWhiteSpace(raw))
         {
-            return;
+            return projectTfms;
         }
 
         var expanded = ExpandProperties(raw, props);
         if (string.IsNullOrWhiteSpace(expanded))
         {
-            return;
+            return projectTfms;
         }
 
+        var projectSeen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         foreach (var part in expanded.Split(';', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries))
         {
-            if (!part.Contains("$(", StringComparison.Ordinal) && seenTfms.Add(part))
+            if (!part.Contains("$(", StringComparison.Ordinal))
             {
-                tfms.Add(part);
+                if (projectSeen.Add(part))
+                {
+                    projectTfms.Add(part);
+                }
+                if (seenTfms.Add(part))
+                {
+                    tfms.Add(part);
+                }
             }
         }
+
+        return projectTfms;
     }
 
     private static string ResolveAssetsFilePath(
         string projDir,
         string projName,
         Dictionary<string, string> props,
-        string? baseIntermediateOutputPath,
-        string? artifactsAnchorDir)
+        OutputPathAnchors anchors)
     {
         if (props.TryGetValue("MSBuildProjectExtensionsPath", out var rawExtensionsPath) &&
             ExpandAndValidateValue(rawExtensionsPath, props) is { } expandedExt)
@@ -335,7 +459,7 @@ internal static partial class WorkspaceProjectInspector
             return Path.Combine(restoreDir, "project.assets.json");
         }
 
-        var expandedInterm = ExpandAndValidateValue(baseIntermediateOutputPath, props);
+        var expandedInterm = ExpandAndValidateValue(anchors.BaseIntermediateOutputPath, props);
         if (!string.IsNullOrWhiteSpace(expandedInterm))
         {
             var normInterm = expandedInterm.Replace('\\', Path.DirectorySeparatorChar).Replace('/', Path.DirectorySeparatorChar);
@@ -343,23 +467,24 @@ internal static partial class WorkspaceProjectInspector
             return Path.Combine(intermDir, "project.assets.json");
         }
 
-        var useArtifacts = props.TryGetValue("UseArtifactsOutput", out var useArtifactsVal) &&
-                           string.Equals(useArtifactsVal.Trim(), "true", StringComparison.OrdinalIgnoreCase);
+        var explicitUseArtifactsFalse = IsPropFalse(props, "UseArtifactsOutput");
         var expandedArtifacts = props.TryGetValue("ArtifactsPath", out var rawArtifactsPath)
             ? ExpandAndValidateValue(rawArtifactsPath, props)
             : null;
 
-        if (useArtifacts || !string.IsNullOrWhiteSpace(expandedArtifacts))
+        if (!explicitUseArtifactsFalse &&
+            (IsPropTrue(props, "UseArtifactsOutput") || !string.IsNullOrWhiteSpace(expandedArtifacts)))
         {
-            var anchor = artifactsAnchorDir ?? projDir;
             string artifactsDir;
             if (!string.IsNullOrWhiteSpace(expandedArtifacts))
             {
+                var anchor = anchors.ArtifactsPathAnchorDir ?? anchors.UseArtifactsAnchorDir ?? projDir;
                 var normArt = expandedArtifacts.Replace('\\', Path.DirectorySeparatorChar).Replace('/', Path.DirectorySeparatorChar);
                 artifactsDir = Path.IsPathRooted(normArt) ? normArt : Path.GetFullPath(normArt, anchor);
             }
             else
             {
+                var anchor = anchors.UseArtifactsAnchorDir ?? projDir;
                 artifactsDir = Path.Combine(anchor, "artifacts");
             }
 
@@ -437,7 +562,7 @@ internal static partial class WorkspaceProjectInspector
 
             if (ext == ".csproj")
             {
-                AddProjectPath(fullTarget);
+                CollectProjectAndReferences(fullTarget, seen, results);
             }
             else if (ext == ".sln")
             {
@@ -446,10 +571,17 @@ internal static partial class WorkspaceProjectInspector
                     var text = File.ReadAllText(fullTarget);
                     foreach (Match match in SlnProjectRegex().Matches(text))
                     {
-                        var rel = match.Groups[1].Value
-                            .Replace('\\', Path.DirectorySeparatorChar)
-                            .Replace('/', Path.DirectorySeparatorChar);
-                        AddProjectPath(Path.GetFullPath(rel, baseDir));
+                        try
+                        {
+                            var rel = match.Groups[1].Value
+                                .Replace('\\', Path.DirectorySeparatorChar)
+                                .Replace('/', Path.DirectorySeparatorChar);
+                            AddProjectPath(Path.GetFullPath(rel, baseDir));
+                        }
+                        catch
+                        {
+                            // Ignore malformed individual solution entry
+                        }
                     }
                 }
                 catch
@@ -464,14 +596,21 @@ internal static partial class WorkspaceProjectInspector
                     var doc = XDocument.Load(fullTarget);
                     foreach (var el in doc.Descendants().Where(e => string.Equals(e.Name.LocalName, "Project", StringComparison.OrdinalIgnoreCase)))
                     {
-                        var pathAttr = el.Attributes().FirstOrDefault(a => string.Equals(a.Name.LocalName, "Path", StringComparison.OrdinalIgnoreCase))?.Value;
-                        if (!string.IsNullOrWhiteSpace(pathAttr) &&
-                            pathAttr.EndsWith(".csproj", StringComparison.OrdinalIgnoreCase))
+                        try
                         {
-                            var rel = pathAttr
-                                .Replace('\\', Path.DirectorySeparatorChar)
-                                .Replace('/', Path.DirectorySeparatorChar);
-                            AddProjectPath(Path.GetFullPath(rel, baseDir));
+                            var pathAttr = el.Attributes().FirstOrDefault(a => string.Equals(a.Name.LocalName, "Path", StringComparison.OrdinalIgnoreCase))?.Value;
+                            if (!string.IsNullOrWhiteSpace(pathAttr) &&
+                                pathAttr.EndsWith(".csproj", StringComparison.OrdinalIgnoreCase))
+                            {
+                                var rel = pathAttr
+                                    .Replace('\\', Path.DirectorySeparatorChar)
+                                    .Replace('/', Path.DirectorySeparatorChar);
+                                AddProjectPath(Path.GetFullPath(rel, baseDir));
+                            }
+                        }
+                        catch
+                        {
+                            // Ignore malformed individual solution entry
                         }
                     }
                 }
@@ -483,6 +622,90 @@ internal static partial class WorkspaceProjectInspector
         }
 
         return results;
+    }
+
+    private static void CollectProjectAndReferences(
+        string entryProjectPath,
+        HashSet<string> seen,
+        List<string> results)
+    {
+        const int maxProjects = 256;
+        var queue = new Queue<string>();
+        try
+        {
+            var entryFull = Path.GetFullPath(entryProjectPath);
+            if (File.Exists(entryFull) && seen.Add(entryFull))
+            {
+                results.Add(entryFull);
+                queue.Enqueue(entryFull);
+            }
+        }
+        catch
+        {
+            return;
+        }
+
+        while (queue.Count > 0 && results.Count < maxProjects)
+        {
+            var current = queue.Dequeue();
+            var currentDir = Path.GetDirectoryName(current);
+            if (string.IsNullOrWhiteSpace(currentDir))
+            {
+                continue;
+            }
+
+            try
+            {
+                var doc = XDocument.Load(current);
+                if (doc.Root == null)
+                {
+                    continue;
+                }
+
+                var props = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase)
+                {
+                    ["MSBuildProjectDirectory"] = currentDir,
+                    ["MSBuildThisFileDirectory"] = currentDir.EndsWith(Path.DirectorySeparatorChar)
+                        ? currentDir
+                        : currentDir + Path.DirectorySeparatorChar
+                };
+
+                foreach (var el in doc.Root.Descendants()
+                             .Where(e => string.Equals(e.Name.LocalName, "ProjectReference", StringComparison.OrdinalIgnoreCase)))
+                {
+                    var include = GetAttrOrChild(el, "Include", props);
+                    if (string.IsNullOrWhiteSpace(include))
+                    {
+                        continue;
+                    }
+
+                    foreach (var part in SplitItemIds(include, props))
+                    {
+                        if (part.Contains("$(", StringComparison.Ordinal) ||
+                            !part.EndsWith(".csproj", StringComparison.OrdinalIgnoreCase))
+                        {
+                            continue;
+                        }
+
+                        var norm = part.Replace('\\', Path.DirectorySeparatorChar).Replace('/', Path.DirectorySeparatorChar);
+                        var refFull = Path.IsPathRooted(norm) ? Path.GetFullPath(norm) : Path.GetFullPath(norm, currentDir);
+                        if (File.Exists(refFull) && seen.Add(refFull))
+                        {
+                            results.Add(refFull);
+                            queue.Enqueue(refFull);
+                            if (results.Count >= maxProjects)
+                            {
+                                return;
+                            }
+                        }
+                    }
+                }
+            }
+            catch
+            {
+                // Ignore unreadable project file
+            }
+        }
     }
 
     private static string? FindNearestSolutionOrProject(string? startDirectory)
@@ -540,7 +763,12 @@ internal static partial class WorkspaceProjectInspector
         return doc;
     }
 
-    private static List<string> FindPropsChain(string startDir, string targetFileName, Dictionary<string, XDocument?> xmlCache)
+    private static List<string> FindPropsChain(
+        string startDir,
+        string targetFileName,
+        Dictionary<string, XDocument?> xmlCache,
+        Dictionary<string, string[]?> dirFileCache,
+        Dictionary<string, string> props)
     {
         var chain = new List<string>();
         var visited = new HashSet<string>(s_pathComparer);
@@ -550,11 +778,11 @@ internal static partial class WorkspaceProjectInspector
             var current = new DirectoryInfo(Path.GetFullPath(startDir));
             while (current != null)
             {
-                var match = FindFileCaseInsensitive(current.FullName, targetFileName);
+                var match = FindFileCaseInsensitive(current.FullName, targetFileName, dirFileCache);
                 if (match != null && visited.Add(match))
                 {
                     chain.Add(match);
-                    if (!ImportsParentProps(match, targetFileName, xmlCache))
+                    if (!ImportsParentProps(match, targetFileName, xmlCache, props))
                     {
                         break;
                     }
@@ -571,20 +799,30 @@ internal static partial class WorkspaceProjectInspector
         return chain;
     }
 
-    private static bool ImportsParentProps(string filePath, string expectedFileName, Dictionary<string, XDocument?> xmlCache)
+    private static bool ImportsParentProps(
+        string filePath,
+        string expectedFileName,
+        Dictionary<string, XDocument?> xmlCache,
+        Dictionary<string, string> props)
     {
         var doc = LoadXDocumentCached(filePath, xmlCache);
-        if (doc == null)
+        if (doc?.Root == null)
         {
             return false;
         }
 
-        foreach (var importEl in doc.Descendants().Where(e => string.Equals(e.Name.LocalName, "Import", StringComparison.OrdinalIgnoreCase)))
+        bool CheckImportElement(XElement importEl)
         {
+            var importCond = importEl.Attributes().FirstOrDefault(a => string.Equals(a.Name.LocalName, "Condition", StringComparison.OrdinalIgnoreCase))?.Value;
+            if (!EvaluateMsBuildCondition(importCond, props))
+            {
+                return false;
+            }
+
             var projAttr = importEl.Attributes().FirstOrDefault(a => string.Equals(a.Name.LocalName, "Project", StringComparison.OrdinalIgnoreCase))?.Value;
             if (string.IsNullOrWhiteSpace(projAttr))
             {
-                continue;
+                return false;
             }
 
             var m = GetPathOfFileAboveRegex().Match(projAttr);
@@ -597,17 +835,56 @@ internal static partial class WorkspaceProjectInspector
                 }
             }
 
+            var dirAboveMatch = GetDirectoryNameOfFileAboveRegex().Match(projAttr);
+            if (dirAboveMatch.Success &&
+                string.Equals(dirAboveMatch.Groups[2].Value.Trim(), expectedFileName, StringComparison.OrdinalIgnoreCase))
+            {
+                return true;
+            }
+
             if (projAttr.Contains("..", StringComparison.Ordinal) &&
                 projAttr.Contains(expectedFileName, StringComparison.OrdinalIgnoreCase))
             {
                 return true;
+            }
+
+            return false;
+        }
+
+        foreach (var el in doc.Root.Elements())
+        {
+            var localName = el.Name.LocalName;
+            if (string.Equals(localName, "Import", StringComparison.OrdinalIgnoreCase))
+            {
+                if (CheckImportElement(el))
+                {
+                    return true;
+                }
+            }
+            else if (string.Equals(localName, "ImportGroup", StringComparison.OrdinalIgnoreCase))
+            {
+                var groupCond = el.Attributes().FirstOrDefault(a => string.Equals(a.Name.LocalName, "Condition", StringComparison.OrdinalIgnoreCase))?.Value;
+                if (!EvaluateMsBuildCondition(groupCond, props))
+                {
+                    continue;
+                }
+
+                if (el.Elements().Any(c =>
+                        string.Equals(c.Name.LocalName, "Import", StringComparison.OrdinalIgnoreCase) &&
+                        CheckImportElement(c)))
+                {
+                    return true;
+                }
             }
         }
 
         return false;
     }
 
-    private static string? FindFileCaseInsensitive(string directory, string fileName)
+    private static string? FindFileCaseInsensitive(
+        string directory,
+        string fileName,
+        Dictionary<string, string[]?> dirFileCache)
     {
         var exact = Path.Combine(directory, fileName);
         if (File.Exists(exact))
@@ -622,23 +899,35 @@ internal static partial class WorkspaceProjectInspector
 
         try
         {
-            return Directory.EnumerateFiles(directory, "*", SearchOption.TopDirectoryOnly)
-                .FirstOrDefault(f => string.Equals(Path.GetFileName(f), fileName, StringComparison.OrdinalIgnoreCase));
+            if (!dirFileCache.TryGetValue(directory, out var cachedFiles))
+            {
+                cachedFiles = Directory.Exists(directory)
+                    ? Directory.GetFiles(directory, "*", SearchOption.TopDirectoryOnly)
+                    : null;
+                dirFileCache[directory] = cachedFiles;
+            }
+
+            return cachedFiles?.FirstOrDefault(f =>
+                string.Equals(Path.GetFileName(f), fileName, StringComparison.OrdinalIgnoreCase));
         }
         catch
         {
+            dirFileCache[directory] = null;
             return null;
         }
     }
 
-    private static string? FindFileAbove(string startDir, string fileName)
+    private static string? FindFileAbove(
+        string startDir,
+        string fileName,
+        Dictionary<string, string[]?> dirFileCache)
     {
         try
         {
             var current = new DirectoryInfo(Path.GetFullPath(startDir));
             while (current != null)
             {
-                var found = FindFileCaseInsensitive(current.FullName, fileName);
+                var found = FindFileCaseInsensitive(current.FullName, fileName, dirFileCache);
                 if (found != null)
                 {
                     return found;
@@ -663,10 +952,16 @@ internal static partial class WorkspaceProjectInspector
         HashSet<string> declaredTfms,
         HashSet<string> visitedFiles,
         Dictionary<string, XDocument?> xmlCache,
-        ref string? baseIntermediateOutputPath,
-        ref string? artifactsAnchorDir,
-        MsBuildParseMode mode)
+        Dictionary<string, string[]?> dirFileCache,
+        OutputPathAnchors? anchors,
+        MsBuildParseMode mode,
+        int depth = 0)
     {
+        if (depth >= MaxImportDepth)
+        {
+            return;
+        }
+
         try
         {
             var fullPath = Path.GetFullPath(filePath);
@@ -686,18 +981,28 @@ internal static partial class WorkspaceProjectInspector
                 ? fileDir
                 : fileDir + Path.DirectorySeparatorChar;
             var thisFileName = Path.GetFileName(fullPath);
+            var thisFileBaseName = Path.GetFileNameWithoutExtension(fullPath);
+            var thisFileExtension = Path.GetExtension(fullPath);
+
             var prevThisFileDir = props.TryGetValue("MSBuildThisFileDirectory", out var existingDir) ? existingDir : null;
             var prevThisFile = props.TryGetValue("MSBuildThisFile", out var existingFile) ? existingFile : null;
-            props["MSBuildThisFileDirectory"] = thisFileDirValue;
-            props["MSBuildThisFile"] = thisFileName;
+            var prevThisFileName = props.TryGetValue("MSBuildThisFileName", out var existingFileName) ? existingFileName : null;
+            var prevThisFileExt = props.TryGetValue("MSBuildThisFileExtension", out var existingFileExt) ? existingFileExt : null;
+
+            void RestoreThisFileProps()
+            {
+                props["MSBuildThisFileDirectory"] = thisFileDirValue;
+                props["MSBuildThisFile"] = thisFileName;
+                props["MSBuildThisFileName"] = thisFileBaseName;
+                props["MSBuildThisFileExtension"] = thisFileExtension;
+            }
+
+            RestoreThisFileProps();
 
             var parseProps = mode is MsBuildParseMode.Full or MsBuildParseMode.PropertiesAndImportsOnly;
             var parseItems = mode is MsBuildParseMode.Full or MsBuildParseMode.ItemsOnly;
 
-            void ProcessImportElement(
-                XElement importEl,
-                ref string? baseInterm,
-                ref string? artAnchor)
+            void ProcessImportElement(XElement importEl)
             {
                 var importCond = importEl.Attributes().FirstOrDefault(a => string.Equals(a.Name.LocalName, "Condition", StringComparison.OrdinalIgnoreCase))?.Value;
                 if (!EvaluateMsBuildCondition(importCond, props, declaredTfms))
@@ -711,30 +1016,8 @@ internal static partial class WorkspaceProjectInspector
                     return;
                 }
 
-                if (projAttr.Contains("GetPathOfFileAbove", StringComparison.OrdinalIgnoreCase))
-                {
-                    var aboveMatch = GetPathOfFileAboveRegex().Match(projAttr);
-                    if (aboveMatch.Success && !string.IsNullOrWhiteSpace(aboveMatch.Groups[1].Value))
-                    {
-                        var targetName = aboveMatch.Groups[1].Value.Trim();
-                        if (!string.Equals(targetName, thisFileName, StringComparison.OrdinalIgnoreCase))
-                        {
-                            var parentDir = Directory.GetParent(fileDir)?.FullName ?? fileDir;
-                            var resolvedAbove = FindFileAbove(parentDir, targetName);
-                            if (resolvedAbove != null)
-                            {
-                                ParseMsBuildFile(
-                                    resolvedAbove, props, centralVersions, projectPackages, globalPackages, declaredTfms,
-                                    visitedFiles, xmlCache, ref baseInterm, ref artAnchor, mode);
-                                props["MSBuildThisFileDirectory"] = thisFileDirValue;
-                                props["MSBuildThisFile"] = thisFileName;
-                            }
-                        }
-                    }
-                    return;
-                }
-
-                var expandedImport = ExpandAndValidateValue(projAttr, props);
+                var withFunctions = ExpandMsBuildPathFunctions(projAttr, fileDir, fullPath, props, dirFileCache);
+                var expandedImport = ExpandAndValidateValue(withFunctions, props);
                 if (string.IsNullOrWhiteSpace(expandedImport))
                 {
                     return;
@@ -746,15 +1029,14 @@ internal static partial class WorkspaceProjectInspector
                 {
                     ParseMsBuildFile(
                         resolvedImport, props, centralVersions, projectPackages, globalPackages, declaredTfms,
-                        visitedFiles, xmlCache, ref baseInterm, ref artAnchor, mode);
-                    props["MSBuildThisFileDirectory"] = thisFileDirValue;
-                    props["MSBuildThisFile"] = thisFileName;
+                        visitedFiles, xmlCache, dirFileCache, anchors, mode, depth + 1);
+                    RestoreThisFileProps();
                 }
             }
 
-            try
+            void ProcessElements(IEnumerable<XElement> elements)
             {
-                foreach (var topEl in doc.Root.Elements())
+                foreach (var topEl in elements)
                 {
                     var topName = topEl.Name.LocalName;
                     var topCond = topEl.Attributes().FirstOrDefault(a => string.Equals(a.Name.LocalName, "Condition", StringComparison.OrdinalIgnoreCase))?.Value;
@@ -765,13 +1047,36 @@ internal static partial class WorkspaceProjectInspector
 
                     if (string.Equals(topName, "Import", StringComparison.OrdinalIgnoreCase))
                     {
-                        ProcessImportElement(topEl, ref baseIntermediateOutputPath, ref artifactsAnchorDir);
+                        ProcessImportElement(topEl);
                     }
                     else if (string.Equals(topName, "ImportGroup", StringComparison.OrdinalIgnoreCase))
                     {
                         foreach (var childImport in topEl.Elements().Where(e => string.Equals(e.Name.LocalName, "Import", StringComparison.OrdinalIgnoreCase)))
                         {
-                            ProcessImportElement(childImport, ref baseIntermediateOutputPath, ref artifactsAnchorDir);
+                            ProcessImportElement(childImport);
+                        }
+                    }
+                    else if (string.Equals(topName, "Choose", StringComparison.OrdinalIgnoreCase))
+                    {
+                        var matchedWhen = false;
+                        foreach (var whenEl in topEl.Elements().Where(e => string.Equals(e.Name.LocalName, "When", StringComparison.OrdinalIgnoreCase)))
+                        {
+                            var whenCond = whenEl.Attributes().FirstOrDefault(a => string.Equals(a.Name.LocalName, "Condition", StringComparison.OrdinalIgnoreCase))?.Value;
+                            if (EvaluateMsBuildCondition(whenCond, props, declaredTfms))
+                            {
+                                ProcessElements(whenEl.Elements());
+                                matchedWhen = true;
+                                break;
+                            }
+                        }
+
+                        if (!matchedWhen)
+                        {
+                            var otherwiseEl = topEl.Elements().FirstOrDefault(e => string.Equals(e.Name.LocalName, "Otherwise", StringComparison.OrdinalIgnoreCase));
+                            if (otherwiseEl != null)
+                            {
+                                ProcessElements(otherwiseEl.Elements());
+                            }
                         }
                     }
                     else if (parseProps && string.Equals(topName, "PropertyGroup", StringComparison.OrdinalIgnoreCase))
@@ -794,9 +1099,16 @@ internal static partial class WorkspaceProjectInspector
                             if (string.IsNullOrWhiteSpace(rawVal))
                             {
                                 props.Remove(name);
-                                if (string.Equals(name, "BaseIntermediateOutputPath", StringComparison.OrdinalIgnoreCase))
+                                if (anchors != null)
                                 {
-                                    baseIntermediateOutputPath = null;
+                                    if (string.Equals(name, "BaseIntermediateOutputPath", StringComparison.OrdinalIgnoreCase))
+                                    {
+                                        anchors.BaseIntermediateOutputPath = null;
+                                    }
+                                    else if (string.Equals(name, "ArtifactsPath", StringComparison.OrdinalIgnoreCase))
+                                    {
+                                        anchors.ArtifactsPathAnchorDir = null;
+                                    }
                                 }
                                 continue;
                             }
@@ -825,15 +1137,27 @@ internal static partial class WorkspaceProjectInspector
                                     }
                                 }
                             }
-                            else if (string.Equals(name, "BaseIntermediateOutputPath", StringComparison.OrdinalIgnoreCase))
+                            else if (anchors != null)
                             {
-                                baseIntermediateOutputPath = expanded;
-                            }
-                            else if ((string.Equals(name, "UseArtifactsOutput", StringComparison.OrdinalIgnoreCase) &&
-                                      string.Equals(expanded, "true", StringComparison.OrdinalIgnoreCase)) ||
-                                     string.Equals(name, "ArtifactsPath", StringComparison.OrdinalIgnoreCase))
-                            {
-                                artifactsAnchorDir ??= fileDir;
+                                if (string.Equals(name, "BaseIntermediateOutputPath", StringComparison.OrdinalIgnoreCase))
+                                {
+                                    anchors.BaseIntermediateOutputPath = expanded;
+                                }
+                                else if (string.Equals(name, "UseArtifactsOutput", StringComparison.OrdinalIgnoreCase))
+                                {
+                                    if (string.Equals(expanded, "true", StringComparison.OrdinalIgnoreCase))
+                                    {
+                                        anchors.UseArtifactsAnchorDir ??= fileDir;
+                                    }
+                                    else if (string.Equals(expanded, "false", StringComparison.OrdinalIgnoreCase))
+                                    {
+                                        anchors.UseArtifactsAnchorDir = null;
+                                    }
+                                }
+                                else if (string.Equals(name, "ArtifactsPath", StringComparison.OrdinalIgnoreCase))
+                                {
+                                    anchors.ArtifactsPathAnchorDir = fileDir;
+                                }
                             }
                         }
                     }
@@ -850,7 +1174,7 @@ internal static partial class WorkspaceProjectInspector
                             var localName = item.Name.LocalName;
                             if (string.Equals(localName, "PackageVersion", StringComparison.OrdinalIgnoreCase))
                             {
-                                var removeAttr = GetAttrOrChild(item, "Remove");
+                                var removeAttr = GetAttrOrChild(item, "Remove", props, declaredTfms);
                                 if (!string.IsNullOrWhiteSpace(removeAttr))
                                 {
                                     foreach (var id in SplitItemIds(removeAttr, props))
@@ -860,8 +1184,9 @@ internal static partial class WorkspaceProjectInspector
                                     continue;
                                 }
 
-                                var idSpec = GetAttrOrChild(item, "Include") ?? GetAttrOrChild(item, "Update");
-                                var ver = GetAttrOrChild(item, "Version");
+                                var idSpec = GetAttrOrChild(item, "Include", props, declaredTfms)
+                                             ?? GetAttrOrChild(item, "Update", props, declaredTfms);
+                                var ver = GetAttrOrChild(item, "Version", props, declaredTfms);
                                 if (!string.IsNullOrWhiteSpace(idSpec) && !string.IsNullOrWhiteSpace(ver))
                                 {
                                     var expandedVer = ExpandProperties(ver.Trim(), props);
@@ -873,7 +1198,7 @@ internal static partial class WorkspaceProjectInspector
                             }
                             else if (string.Equals(localName, "GlobalPackageReference", StringComparison.OrdinalIgnoreCase))
                             {
-                                var removeAttr = GetAttrOrChild(item, "Remove");
+                                var removeAttr = GetAttrOrChild(item, "Remove", props, declaredTfms);
                                 if (!string.IsNullOrWhiteSpace(removeAttr))
                                 {
                                     foreach (var id in SplitItemIds(removeAttr, props))
@@ -883,8 +1208,9 @@ internal static partial class WorkspaceProjectInspector
                                     continue;
                                 }
 
-                                var idSpec = GetAttrOrChild(item, "Include") ?? GetAttrOrChild(item, "Update");
-                                var ver = GetAttrOrChild(item, "Version");
+                                var idSpec = GetAttrOrChild(item, "Include", props, declaredTfms)
+                                             ?? GetAttrOrChild(item, "Update", props, declaredTfms);
+                                var ver = GetAttrOrChild(item, "Version", props, declaredTfms);
                                 if (!string.IsNullOrWhiteSpace(idSpec))
                                 {
                                     var expandedVer = !string.IsNullOrWhiteSpace(ver) ? ExpandProperties(ver.Trim(), props) : null;
@@ -896,7 +1222,7 @@ internal static partial class WorkspaceProjectInspector
                             }
                             else if (string.Equals(localName, "PackageReference", StringComparison.OrdinalIgnoreCase))
                             {
-                                var removeAttr = GetAttrOrChild(item, "Remove");
+                                var removeAttr = GetAttrOrChild(item, "Remove", props, declaredTfms);
                                 if (!string.IsNullOrWhiteSpace(removeAttr))
                                 {
                                     foreach (var id in SplitItemIds(removeAttr, props))
@@ -906,10 +1232,10 @@ internal static partial class WorkspaceProjectInspector
                                     continue;
                                 }
 
-                                var includeAttr = GetAttrOrChild(item, "Include");
-                                var updateAttr = GetAttrOrChild(item, "Update");
-                                var rawVer = GetAttrOrChild(item, "Version");
-                                var rawOverride = GetAttrOrChild(item, "VersionOverride");
+                                var includeAttr = GetAttrOrChild(item, "Include", props, declaredTfms);
+                                var updateAttr = GetAttrOrChild(item, "Update", props, declaredTfms);
+                                var rawVer = GetAttrOrChild(item, "Version", props, declaredTfms);
+                                var rawOverride = GetAttrOrChild(item, "VersionOverride", props, declaredTfms);
                                 var expandedVer = !string.IsNullOrWhiteSpace(rawVer) ? ExpandProperties(rawVer.Trim(), props) : null;
                                 var expandedOverride = !string.IsNullOrWhiteSpace(rawOverride) ? ExpandProperties(rawOverride.Trim(), props) : null;
 
@@ -948,31 +1274,98 @@ internal static partial class WorkspaceProjectInspector
                     }
                 }
             }
+
+            try
+            {
+                ProcessElements(doc.Root.Elements());
+            }
             finally
             {
-                if (prevThisFileDir != null)
-                {
-                    props["MSBuildThisFileDirectory"] = prevThisFileDir;
-                }
-                else
-                {
-                    props.Remove("MSBuildThisFileDirectory");
-                }
-
-                if (prevThisFile != null)
-                {
-                    props["MSBuildThisFile"] = prevThisFile;
-                }
-                else
-                {
-                    props.Remove("MSBuildThisFile");
-                }
+                RestoreOrRemoveProp(props, "MSBuildThisFileDirectory", prevThisFileDir);
+                RestoreOrRemoveProp(props, "MSBuildThisFile", prevThisFile);
+                RestoreOrRemoveProp(props, "MSBuildThisFileName", prevThisFileName);
+                RestoreOrRemoveProp(props, "MSBuildThisFileExtension", prevThisFileExt);
             }
         }
         catch
         {
             // Ignore malformed or unreadable MSBuild XML
         }
+    }
+
+    private static void RestoreOrRemoveProp(Dictionary<string, string> props, string key, string? previous)
+    {
+        if (previous != null)
+        {
+            props[key] = previous;
+        }
+        else
+        {
+            props.Remove(key);
+        }
+    }
+
+    private static string ExpandMsBuildPathFunctions(
+        string input,
+        string fileDir,
+        string currentFullPath,
+        Dictionary<string, string> props,
+        Dictionary<string, string[]?> dirFileCache)
+    {
+        string ResolveAbove(string startDirExpr, string fileNameExpr, bool returnDirectoryOnly)
+        {
+            var expandedFileName = ExpandProperties(fileNameExpr, props).Trim();
+            if (string.IsNullOrWhiteSpace(expandedFileName))
+            {
+                return string.Empty;
+            }
+
+            string startDir;
+            var trimmedStart = startDirExpr.Trim();
+            if (string.IsNullOrWhiteSpace(trimmedStart))
+            {
+                startDir = fileDir;
+            }
+            else
+            {
+                var expandedStart = ExpandProperties(trimmedStart, props)
+                    .Replace('\\', Path.DirectorySeparatorChar)
+                    .Replace('/', Path.DirectorySeparatorChar);
+                startDir = Path.IsPathRooted(expandedStart)
+                    ? Path.GetFullPath(expandedStart)
+                    : Path.GetFullPath(expandedStart, fileDir);
+            }
+
+            var resolved = FindFileAbove(startDir, expandedFileName, dirFileCache);
+            if (resolved != null && s_pathComparer.Equals(Path.GetFullPath(resolved), currentFullPath))
+            {
+                var parent = Directory.GetParent(Path.GetDirectoryName(currentFullPath)!)?.FullName;
+                resolved = parent != null ? FindFileAbove(parent, expandedFileName, dirFileCache) : null;
+            }
+
+            if (resolved == null)
+            {
+                return string.Empty;
+            }
+
+            return returnDirectoryOnly
+                ? (Path.GetDirectoryName(resolved) ?? string.Empty)
+                : resolved;
+        }
+
+        var result = GetPathOfFileAboveRegex().Replace(input, m =>
+        {
+            var fileNameExpr = !string.IsNullOrWhiteSpace(m.Groups[1].Value)
+                ? m.Groups[1].Value
+                : m.Groups[2].Value;
+            var startExpr = m.Groups[3].Success ? m.Groups[3].Value : string.Empty;
+            return ResolveAbove(startExpr, fileNameExpr, returnDirectoryOnly: false);
+        });
+
+        result = GetDirectoryNameOfFileAboveRegex().Replace(result, m =>
+            ResolveAbove(m.Groups[1].Value, m.Groups[2].Value, returnDirectoryOnly: true));
+
+        return result;
     }
 
     private static string[] SplitItemIds(string rawSpec, Dictionary<string, string> props)
@@ -1013,7 +1406,12 @@ internal static partial class WorkspaceProjectInspector
             return andParts.All(p => EvaluateMsBuildCondition(p, props, declaredTfms));
         }
 
-        // For multi-targeted projects (TargetFrameworks set, TargetFramework unset), match $(TargetFramework) against declaredTfms
+        if (trimmed.StartsWith('!'))
+        {
+            return !EvaluateMsBuildCondition(trimmed[1..], props, declaredTfms);
+        }
+
+        // Fallback for multi-targeted scenarios when $(TargetFramework) is evaluated before inner-build split
         if (declaredTfms is { Count: > 0 } && !props.ContainsKey("TargetFramework"))
         {
             var rawMatch = MsBuildQuotedConditionRegex().Match(trimmed);
@@ -1024,14 +1422,14 @@ internal static partial class WorkspaceProjectInspector
                 var rawRhs = rawMatch.Groups[3].Value.Trim();
                 if (string.Equals(rawLhs, "$(TargetFramework)", StringComparison.OrdinalIgnoreCase))
                 {
-                    var expandedRhs = ExpandConditionOperand(rawRhs, props);
+                    var expandedRhs = ExpandPropertiesRemovingUnset(rawRhs, props);
                     return rawOp == "=="
                         ? declaredTfms.Contains(expandedRhs)
                         : declaredTfms.Any(t => !string.Equals(t, expandedRhs, StringComparison.OrdinalIgnoreCase));
                 }
                 if (string.Equals(rawRhs, "$(TargetFramework)", StringComparison.OrdinalIgnoreCase))
                 {
-                    var expandedLhs = ExpandConditionOperand(rawLhs, props);
+                    var expandedLhs = ExpandPropertiesRemovingUnset(rawLhs, props);
                     return rawOp == "=="
                         ? declaredTfms.Contains(expandedLhs)
                         : declaredTfms.Any(t => !string.Equals(t, expandedLhs, StringComparison.OrdinalIgnoreCase));
@@ -1039,23 +1437,22 @@ internal static partial class WorkspaceProjectInspector
             }
         }
 
-        var expanded = ExpandConditionOperand(trimmed, props);
-        var quotedMatch = MsBuildQuotedConditionRegex().Match(expanded);
-        if (quotedMatch.Success)
+        var expanded = StripOuterParens(ExpandPropertiesRemovingUnset(trimmed, props).Trim());
+        if (string.Equals(expanded, "false", StringComparison.OrdinalIgnoreCase))
         {
-            var lhs = quotedMatch.Groups[1].Value;
-            var op = quotedMatch.Groups[2].Value;
-            var rhs = quotedMatch.Groups[3].Value;
-            var eq = string.Equals(lhs, rhs, StringComparison.OrdinalIgnoreCase);
-            return op == "==" ? eq : !eq;
+            return false;
+        }
+        if (string.Equals(expanded, "true", StringComparison.OrdinalIgnoreCase))
+        {
+            return true;
         }
 
-        var simpleMatch = MsBuildSimpleEqualityRegex().Match(expanded);
-        if (simpleMatch.Success)
+        var eqMatch = MsBuildEqualityConditionRegex().Match(expanded);
+        if (eqMatch.Success)
         {
-            var lhs = simpleMatch.Groups[1].Value;
-            var op = simpleMatch.Groups[2].Value;
-            var rhs = simpleMatch.Groups[3].Value;
+            var lhs = eqMatch.Groups[1].Success ? eqMatch.Groups[1].Value : eqMatch.Groups[2].Value;
+            var op = eqMatch.Groups[3].Value;
+            var rhs = eqMatch.Groups[4].Success ? eqMatch.Groups[4].Value : eqMatch.Groups[5].Value;
             var eq = string.Equals(lhs, rhs, StringComparison.OrdinalIgnoreCase);
             return op == "==" ? eq : !eq;
         }
@@ -1063,9 +1460,26 @@ internal static partial class WorkspaceProjectInspector
         return true;
     }
 
-    private static string ExpandConditionOperand(string input, Dictionary<string, string> props) =>
-        MsBuildPropertyRegex().Replace(input, m =>
-            props.TryGetValue(m.Groups[1].Value, out var val) ? val : string.Empty);
+    private static string ExpandPropertiesRemovingUnset(string input, Dictionary<string, string> props)
+    {
+        var current = input;
+        for (int pass = 0; pass < 5; pass++)
+        {
+            var changed = false;
+            var next = MsBuildPropertyRegex().Replace(current, m =>
+            {
+                changed = true;
+                return props.TryGetValue(m.Groups[1].Value, out var val) ? val : string.Empty;
+            });
+
+            current = next;
+            if (!changed)
+            {
+                break;
+            }
+        }
+        return current;
+    }
 
     private static string StripOuterParens(string text)
     {
@@ -1143,7 +1557,11 @@ internal static partial class WorkspaceProjectInspector
         return parts;
     }
 
-    private static string? GetAttrOrChild(XElement element, string name)
+    private static string? GetAttrOrChild(
+        XElement element,
+        string name,
+        Dictionary<string, string>? props = null,
+        HashSet<string>? declaredTfms = null)
     {
         var attr = element.Attributes()
             .FirstOrDefault(a => string.Equals(a.Name.LocalName, name, StringComparison.OrdinalIgnoreCase))
@@ -1153,10 +1571,27 @@ internal static partial class WorkspaceProjectInspector
             return attr;
         }
 
-        var child = element.Elements()
-            .FirstOrDefault(e => string.Equals(e.Name.LocalName, name, StringComparison.OrdinalIgnoreCase))
-            ?.Value;
-        return string.IsNullOrWhiteSpace(child) ? null : child;
+        string? result = null;
+        foreach (var child in element.Elements()
+                     .Where(e => string.Equals(e.Name.LocalName, name, StringComparison.OrdinalIgnoreCase)))
+        {
+            var cond = child.Attributes()
+                .FirstOrDefault(a => string.Equals(a.Name.LocalName, "Condition", StringComparison.OrdinalIgnoreCase))
+                ?.Value;
+            if (props != null
+                ? !EvaluateMsBuildCondition(cond, props, declaredTfms)
+                : !string.IsNullOrWhiteSpace(cond) && !EvaluateMsBuildCondition(cond, new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase)))
+            {
+                continue;
+            }
+
+            if (!string.IsNullOrWhiteSpace(child.Value))
+            {
+                result = child.Value;
+            }
+        }
+
+        return result;
     }
 
     private static string ExpandProperties(string input, Dictionary<string, string> props)

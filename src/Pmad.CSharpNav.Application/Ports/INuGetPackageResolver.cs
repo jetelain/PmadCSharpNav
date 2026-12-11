@@ -11,7 +11,8 @@ public sealed record ResolvedNuGetPackage(
     string? ReadmePath = null,
     IReadOnlyList<string>? DependencyAssemblyPaths = null,
     string? ResolutionSource = null,
-    string? NuGetPackagesPath = null)
+    string? NuGetPackagesPath = null,
+    IReadOnlyList<string>? FrameworkReferences = null)
 {
     public IReadOnlyList<string> AllAssemblyPaths =>
         DependencyAssemblyPaths is { Count: > 0 }

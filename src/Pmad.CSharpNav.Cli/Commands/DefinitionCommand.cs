@@ -49,11 +49,17 @@ public static class DefinitionCommand
             var format = parseResult.GetValue(globals.FormatOption) ?? GlobalOptions.GetDefaultFormat();
             var noColor = parseResult.GetValue(globals.NoColorOption);
             var useColor = ConsoleColorizer.ShouldUseColor(noColor);
-            var theme = useColor ? ColorTheme.Default : ColorTheme.None;
+            var errorTheme = ConsoleColorizer.ShouldUseErrorColor(noColor) ? ColorTheme.Default : ColorTheme.None;
+
+            if (!string.IsNullOrWhiteSpace(symbol) && !string.IsNullOrWhiteSpace(file))
+            {
+                await OutputFormatter.WriteLocalErrorAsync("INVALID_REQUEST", "--symbol cannot be combined with --file.", format, errorTheme);
+                return 1;
+            }
 
             if (string.IsNullOrWhiteSpace(symbol) && string.IsNullOrWhiteSpace(file))
             {
-                await OutputFormatter.WriteLocalErrorAsync("INVALID_REQUEST", "Either --symbol or --file (with optional --line and --column) must be specified.", format, theme);
+                await OutputFormatter.WriteLocalErrorAsync("INVALID_REQUEST", "Either --symbol or --file (with optional --line and --column) must be specified.", format, errorTheme);
                 return 1;
             }
 
@@ -62,7 +68,7 @@ public static class DefinitionCommand
                 var solutionPath = NavDaemonClient.ResolveSolutionPath(specifiedSolution);
                 var req = new FindDefinitionRequest(
                     Symbol: symbol,
-                    File: file != null ? Path.GetFullPath(file) : null,
+                    File: !string.IsNullOrWhiteSpace(file) ? Path.GetFullPath(file) : null,
                     Line: line,
                     Column: col,
                     Project: project,
@@ -80,12 +86,12 @@ public static class DefinitionCommand
             }
             catch (NavClientException ex)
             {
-                await OutputFormatter.WriteNavClientErrorAsync(ex, format, theme, includeRelativeCandidates: true);
+                await OutputFormatter.WriteNavClientErrorAsync(ex, format, errorTheme, includeRelativeCandidates: true);
                 return 1;
             }
             catch (Exception ex)
             {
-                await OutputFormatter.WriteExceptionErrorAsync(ex, format, theme);
+                await OutputFormatter.WriteExceptionErrorAsync(ex, format, errorTheme);
                 return 1;
             }
         });

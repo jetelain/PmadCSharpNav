@@ -368,6 +368,10 @@ public static class OutputFormatter
                 }
             }
             if (res.Type.BaseType != null) sb.AppendLine(CultureInfo.InvariantCulture, $"  {theme.Dim("Base:")} {theme.Symbol(res.Type.BaseType)}");
+            if (res.Type.Interfaces != null && res.Type.Interfaces.Count > 0)
+            {
+                sb.AppendLine(CultureInfo.InvariantCulture, $"  {theme.Dim("Interfaces:")} {string.Join(", ", res.Type.Interfaces.Select(i => theme.Symbol(i)))}");
+            }
             if (!string.IsNullOrWhiteSpace(res.Type.Summary)) sb.AppendLine(CultureInfo.InvariantCulture, $"  {theme.Dim("Summary:")} {res.Type.Summary}");
 
             AppendMemberSectionText(sb, "Constructors", res.Constructors, theme);
@@ -410,7 +414,8 @@ public static class OutputFormatter
         }
         else
         {
-            sb.AppendLine(theme.Dim($"// Decompiled from: {res.Assembly} ({res.Type})"));
+            var memberSuffix = !string.IsNullOrWhiteSpace(res.Member) ? $".{res.Member}" : "";
+            sb.AppendLine(theme.Dim($"// Decompiled from: {res.Assembly} ({res.Type}{memberSuffix})"));
             if (!string.IsNullOrWhiteSpace(res.PackageId))
             {
                 sb.AppendLine(theme.Dim($"// Package: {res.PackageId}@{res.PackageVersion}{decompileTfmSuffix}"));
@@ -419,6 +424,7 @@ public static class OutputFormatter
                     sb.AppendLine(theme.Dim($"// Note: Version {res.PackageVersion} resolved from NUGET_PACKAGES cache (not pinned in workspace)."));
                 }
             }
+            if (res.IsReferenceAssemblyOnly) sb.AppendLine(theme.Warning("// Warning: Reference assembly only (no method bodies)"));
             sb.AppendLine(res.Source);
         }
 

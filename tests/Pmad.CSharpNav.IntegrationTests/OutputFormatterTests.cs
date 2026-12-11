@@ -650,4 +650,33 @@ public sealed class OutputFormatterTests
             Console.SetError(originalErr);
         }
     }
+
+    [Fact]
+    public void FormatExploreAndDecompile_TextMode_IncludesInterfacesMemberAndRefAssemblyWarning()
+    {
+        var explore = new ExploreTypeResponse(
+            new TypeSummaryDto(
+                Name: "MyService",
+                FullName: "MyApp.MyService",
+                Kind: "Class",
+                Accessibility: "Public",
+                Modifiers: ["sealed"],
+                BaseType: "System.Object",
+                Interfaces: ["MyApp.IService", "System.IDisposable"]));
+
+        var exploreText = OutputFormatter.FormatExplore(explore, "text");
+        exploreText.Should().Contain("Interfaces: MyApp.IService, System.IDisposable");
+
+        var decompile = new DecompileResponse(
+            Assembly: "System.Runtime",
+            Type: "System.Uri",
+            Member: "IsLoopback",
+            LanguageVersion: "CSharp10",
+            Source: "public bool IsLoopback { get; }",
+            IsReferenceAssemblyOnly: true);
+
+        var decompileText = OutputFormatter.FormatDecompile(decompile, "text");
+        decompileText.Should().Contain("(System.Uri.IsLoopback)");
+        decompileText.Should().Contain("// Warning: Reference assembly only (no method bodies)");
+    }
 }

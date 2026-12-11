@@ -26,8 +26,8 @@ All `csnav` subcommands accept these global options:
 - `--no-color`: Disable ANSI color codes (also disabled automatically when `NO_COLOR` is set or output is redirected).
 
 > **Stream Hygiene for `--format json`**:
-> Daemon lifecycle logs (`[csnav] Starting background daemon...`, `[csnav] Daemon ready...`, `[csnav] Workspace initialized and file watcher active.`) are emitted exclusively on `stderr`.
-> When parsing JSON output (`--format json`), **keep `stderr` separate from `stdout` (do NOT merge streams with `2>&1`)** so `stdout` remains pure, valid JSON.
+> Daemon lifecycle logs (`[csnav] Starting background daemon...`, `[csnav] Daemon ready...`, `[csnav] Workspace initialized and file watcher active.`) and CLI argument parse/validation errors are emitted exclusively on `stderr`.
+> When `--format json` is used, both normal responses and structured `ErrorResponse` JSON objects are written to `stdout` (with exit code `1` on errors) so callers only parse `stdout`. **Keep `stderr` separate from `stdout` (do NOT merge streams with `2>&1`)** so `stdout` remains pure, valid JSON.
 
 ---
 
@@ -276,17 +276,17 @@ csnav package clean --format json
 Controls the warm background daemon managing the Roslyn workspace.
 
 ```bash
-# Check status of the background daemon (supports --format json)
+# Check status of an existing background daemon without auto-spawning one (supports --format json, --standalone)
 csnav server status
 csnav server status --format json
 
-# Explicitly start the background daemon (supports --format json)
+# Explicitly start the background daemon (supports --format json, --standalone)
 csnav server start
 
 # Force full workspace reload from disk
 csnav server reload
 
-# Gracefully stop daemon
+# Gracefully stop daemon (supports --standalone)
 csnav server stop
 ```
 
@@ -331,12 +331,12 @@ Result items in `--format json` include stable location and identity fields desi
 ## Daemon Failure & Recovery
 
 ### Cold-Start Cost vs. Warm Queries
-- **First Query (Cold Start)**: Automatically spawns the background daemon and blocks while Roslyn loads and compiles the solution (`stderr` prints `[csnav] Starting background daemon...` and `[csnav] Daemon ready...`). **Give the first command a generous timeout (e.g. `120s`–`300s` on large solutions).**
+- **First Query (Cold Start)**: Automatically spawns the background daemon and blocks while Roslyn loads and compiles the solution (`stderr` prints `[csnav] Starting background daemon...` and `[csnav] Daemon ready...`). Default timeouts are 30s for navigation queries, 90s for NuGet package/search operations, and 120s for workspace reload (**give the first cold-start command a generous shell timeout, e.g. `120s`–`300s` on large solutions**).
 - **Subsequent Queries (Warm Daemon)**: Answered from the in-memory Roslyn snapshot in milliseconds.
 
 ### Unrestored Workspaces & Offline `NUGET_PACKAGES` Support
 When a repository has **not** been restored (`obj/project.assets.json` is missing), Roslyn cannot resolve NuGet references from the workspace compilation alone:
-- **`csnav server status`** reports `isRestored: false`, `unrestoredProjectCount`, `unrestoredProjects`, and `restoreHint`.
+- **`csnav server status`** reports `isRestored: false`, `unrestoredProjectCount`, `totalProjectCount`, `unrestoredProjects`, and `restoreHint`.
 - **Automatic `NUGET_PACKAGES` Fallback**: `decompile`, `inspect`, and `search` automatically probe `NUGET_PACKAGES` (falling back to `~/.nuget/packages`) in strictly read-only, offline mode using `--assembly` names and workspace `<PackageReference>` / `Directory.Packages.props` (`<PackageVersion>`) declarations.
 - **Explicit `--package <id[@version]>`**: Resolves directly from `NUGET_PACKAGES` using version priority: explicit version -> `.csproj` `<PackageReference>` / `Directory.Packages.props` -> highest cached version (`cache-latest` is noted in output). Always prefers `lib/<tfm>` over `ref/` so decompilation returns real IL bodies.
 - **Actionable Diagnostics & Recovery**: When an external symbol cannot be resolved in an unrestored workspace, JSON `ErrorResponse` includes `workspaceRestored: false`, `nuGetPackagesPath`, and `hint` (and markdown/text `stderr` prints the `Error [CODE]:` message and `Hint:` line):

@@ -12,21 +12,45 @@ public static class ServerCommand
     {
         var serverCmd = new Command("server", "Manage the background csnav daemon");
 
+        var statusStandaloneOption = new Option<bool>("--standalone") { Description = "Target the standalone (solution-less) daemon", DefaultValueFactory = _ => false };
         var statusCmd = new Command("status", "Check the status of the background daemon");
+        statusCmd.Add(statusStandaloneOption);
         statusCmd.SetAction(async (parseResult, ct) =>
         {
             var specifiedSolution = parseResult.GetValue(globals.SolutionOption);
+            var standalone = parseResult.GetValue(statusStandaloneOption);
             var format = parseResult.GetValue(globals.FormatOption) ?? GlobalOptions.GetDefaultFormat();
             var noColor = parseResult.GetValue(globals.NoColorOption);
-            var theme = ConsoleColorizer.ShouldUseColor(noColor) ? ColorTheme.Default : ColorTheme.None;
+            var theme = ConsoleColorizer.ShouldUseErrorColor(noColor) ? ColorTheme.Default : ColorTheme.None;
+
+            if (standalone && !string.IsNullOrWhiteSpace(specifiedSolution))
+            {
+                await OutputFormatter.WriteLocalErrorAsync("INVALID_REQUEST", "--standalone cannot be combined with --solution.", format, theme);
+                return 1;
+            }
 
             try
             {
-                var solutionPath = NavDaemonClient.ResolveSolutionPath(specifiedSolution, allowStandalone: true);
+                var solutionPath = standalone
+                    ? NavConstants.StandaloneSolutionSentinel
+                    : NavDaemonClient.ResolveSolutionPath(specifiedSolution, allowStandalone: true);
                 var displaySolution = NavDiscovery.IsStandalone(solutionPath) ? "standalone mode" : solutionPath;
                 var running = await client.GetRunningDiscoveryAsync(solutionPath, ct);
 
-                if (running == null)
+                WorkspaceStatusResponse? status = null;
+                if (running != null)
+                {
+                    try
+                    {
+                        status = await client.GetAsync<WorkspaceStatusResponse>(running, "/api/status", ct);
+                    }
+                    catch (HttpRequestException)
+                    {
+                        status = null;
+                    }
+                }
+
+                if (running == null || status == null)
                 {
                     if (format.Equals("json", StringComparison.OrdinalIgnoreCase))
                     {
@@ -42,8 +66,6 @@ public static class ServerCommand
                     }
                     return 0;
                 }
-
-                var status = await client.GetAsync<WorkspaceStatusResponse>(solutionPath, "/api/status", ct);
                 var statusSolution = NavDiscovery.IsStandalone(status.SolutionPath) ? "standalone mode" : status.SolutionPath;
                 var totalRestorable = status.TotalProjectCount ?? Math.Max(status.ProjectCount, status.UnrestoredProjectCount ?? 0);
                 var unrestoredSummary = (status.UnrestoredProjectCount ?? 0) > 0
@@ -118,16 +140,26 @@ public static class ServerCommand
             }
         });
 
+        var startStandaloneOption = new Option<bool>("--standalone") { Description = "Start the standalone (solution-less) daemon", DefaultValueFactory = _ => false };
         var startCmd = new Command("start", "Start the background daemon if not already running");
+        startCmd.Add(startStandaloneOption);
         startCmd.SetAction(async (parseResult, ct) =>
         {
             var specifiedSolution = parseResult.GetValue(globals.SolutionOption);
+            var standalone = parseResult.GetValue(startStandaloneOption);
             var format = parseResult.GetValue(globals.FormatOption) ?? GlobalOptions.GetDefaultFormat();
             var noColor = parseResult.GetValue(globals.NoColorOption);
-            var theme = ConsoleColorizer.ShouldUseColor(noColor) ? ColorTheme.Default : ColorTheme.None;
+            var theme = ConsoleColorizer.ShouldUseErrorColor(noColor) ? ColorTheme.Default : ColorTheme.None;
+            if (standalone && !string.IsNullOrWhiteSpace(specifiedSolution))
+            {
+                await OutputFormatter.WriteLocalErrorAsync("INVALID_REQUEST", "--standalone cannot be combined with --solution.", format, theme);
+                return 1;
+            }
             try
             {
-                var solutionPath = NavDaemonClient.ResolveSolutionPath(specifiedSolution);
+                var solutionPath = standalone
+                    ? NavConstants.StandaloneSolutionSentinel
+                    : NavDaemonClient.ResolveSolutionPath(specifiedSolution);
                 var info = await client.EnsureStartedAsync(solutionPath, Console.Error, ct);
                 if (format.Equals("json", StringComparison.OrdinalIgnoreCase))
                 {
@@ -154,16 +186,26 @@ public static class ServerCommand
             }
         });
 
+        var stopStandaloneOption = new Option<bool>("--standalone") { Description = "Stop the standalone (solution-less) daemon", DefaultValueFactory = _ => false };
         var stopCmd = new Command("stop", "Stop the background daemon gracefully");
+        stopCmd.Add(stopStandaloneOption);
         stopCmd.SetAction(async (parseResult, ct) =>
         {
             var specifiedSolution = parseResult.GetValue(globals.SolutionOption);
+            var standalone = parseResult.GetValue(stopStandaloneOption);
             var format = parseResult.GetValue(globals.FormatOption) ?? GlobalOptions.GetDefaultFormat();
             var noColor = parseResult.GetValue(globals.NoColorOption);
-            var theme = ConsoleColorizer.ShouldUseColor(noColor) ? ColorTheme.Default : ColorTheme.None;
+            var theme = ConsoleColorizer.ShouldUseErrorColor(noColor) ? ColorTheme.Default : ColorTheme.None;
+            if (standalone && !string.IsNullOrWhiteSpace(specifiedSolution))
+            {
+                await OutputFormatter.WriteLocalErrorAsync("INVALID_REQUEST", "--standalone cannot be combined with --solution.", format, theme);
+                return 1;
+            }
             try
             {
-                var solutionPath = NavDaemonClient.ResolveSolutionPath(specifiedSolution, allowStandalone: true);
+                var solutionPath = standalone
+                    ? NavConstants.StandaloneSolutionSentinel
+                    : NavDaemonClient.ResolveSolutionPath(specifiedSolution, allowStandalone: true);
                 var stopped = await client.StopDaemonAsync(solutionPath, ct);
                 if (format.Equals("json", StringComparison.OrdinalIgnoreCase))
                 {

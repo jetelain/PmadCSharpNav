@@ -1,3 +1,4 @@
+using System.Runtime.ExceptionServices;
 using Pmad.CSharpNav.Application.Exceptions;
 using Pmad.CSharpNav.Application.Ports;
 using Pmad.CSharpNav.Contracts;
@@ -114,13 +115,17 @@ public sealed class SearchApiHandler
             var allowStandaloneAssemblyFallback = canFallbackExternal && !string.IsNullOrWhiteSpace(fallbackAsm);
 
             snapshot = null;
+            NavException? workspaceException = null;
             try
             {
                 snapshot = await _workspace.GetCurrentSnapshotAsync(ct);
             }
-            catch (NavException ex) when (ex.Code == "SOLUTION_REQUIRED" && allowStandaloneAssemblyFallback && !ct.IsCancellationRequested)
+            catch (NavException ex) when (canFallbackExternal &&
+                                          ex.Code is "SOLUTION_REQUIRED" or "WORKSPACE_UNHEALTHY" or "WORKSPACE_LOADING" &&
+                                          !ct.IsCancellationRequested)
             {
-                // Allow standalone NUGET_PACKAGES search when --assembly is specified without a solution
+                workspaceException = ex;
+                // Allow standalone NUGET_PACKAGES search fallback when workspace is unavailable or unrestored
             }
 
             var criteria = new ApiSearchCriteria(
@@ -145,7 +150,9 @@ public sealed class SearchApiHandler
             var restoreInfo = snapshot?.RestoreInfo ?? _workspace.GetRestoreInfo();
             IReadOnlyList<ResolvedNuGetPackage> fallbackCandidates = [];
 
-            if (allMatches.Count == 0 && canFallbackExternal && (!string.IsNullOrWhiteSpace(fallbackAsm) || restoreInfo is { IsRestored: false }))
+            if (allMatches.Count == 0 &&
+                canFallbackExternal &&
+                (!string.IsNullOrWhiteSpace(fallbackAsm) || restoreInfo is { IsRestored: false } || workspaceException != null))
             {
                 var fallbackTypeHint = effectivePattern ?? request.Patterns?.FirstOrDefault(p => !string.IsNullOrWhiteSpace(p));
                 fallbackCandidates = await _packageResolver!.ResolveFallbackPackagesOfflineAsync(
@@ -176,15 +183,19 @@ public sealed class SearchApiHandler
 
                 if (aggregated.Count > 0)
                 {
-                    allMatches = aggregated
-                        .GroupBy(r => !string.IsNullOrEmpty(r.SymbolId) ? r.SymbolId : $"{r.Assembly}#{r.Name}#{r.Signature}")
-                        .Select(g => g.First())
-                        .ToList();
+                    allMatches = RankFallbackMatches(aggregated, effectivePattern, request.Patterns);
                     if (matchedPackages.Count == 1)
                     {
                         resolvedPackage = matchedPackages[0];
                     }
                 }
+            }
+
+            if (allMatches.Count == 0 &&
+                workspaceException != null &&
+                workspaceException is not NavException { Code: "SOLUTION_REQUIRED" })
+            {
+                ExceptionDispatchInfo.Capture(workspaceException).Throw();
             }
 
             if (allMatches.Count == 0 && restoreInfo is { IsRestored: false })
@@ -271,5 +282,76 @@ public sealed class SearchApiHandler
             Hint: responseHint,
             WorkspaceRestored: workspaceRestored,
             NuGetPackagesPath: nuGetPackagesPath);
+    }
+
+    private static List<ApiDefinition> RankFallbackMatches(
+        List<ApiDefinition> aggregated,
+        string? primaryPattern,
+        IReadOnlyList<string>? patterns)
+    {
+        var terms = new List<string>();
+        if (!string.IsNullOrWhiteSpace(primaryPattern))
+        {
+            terms.Add(primaryPattern.Trim().Trim('*'));
+        }
+        if (patterns != null)
+        {
+            foreach (var p in patterns)
+            {
+                if (!string.IsNullOrWhiteSpace(p))
+                {
+                    var clean = p.Trim().Trim('*');
+                    if (!string.IsNullOrEmpty(clean) && !terms.Contains(clean, StringComparer.OrdinalIgnoreCase))
+                    {
+                        terms.Add(clean);
+                    }
+                }
+            }
+        }
+
+        int Score(ApiDefinition item)
+        {
+            if (terms.Count == 0)
+            {
+                return 0;
+            }
+
+            var fullName = item.Name;
+            var withoutParams = fullName.IndexOf('(') is int pIdx and >= 0 ? fullName[..pIdx] : fullName;
+            var shortName = withoutParams.LastIndexOf('.') is int dIdx and >= 0 ? withoutParams[(dIdx + 1)..] : withoutParams;
+            var best = 10;
+
+            foreach (var term in terms)
+            {
+                if (string.IsNullOrEmpty(term))
+                {
+                    continue;
+                }
+                if (string.Equals(shortName, term, StringComparison.OrdinalIgnoreCase) ||
+                    string.Equals(withoutParams, term, StringComparison.OrdinalIgnoreCase))
+                {
+                    best = Math.Min(best, 0);
+                }
+                else if (shortName.StartsWith(term, StringComparison.OrdinalIgnoreCase) ||
+                         withoutParams.StartsWith(term, StringComparison.OrdinalIgnoreCase))
+                {
+                    best = Math.Min(best, 1);
+                }
+                else if (shortName.Contains(term, StringComparison.OrdinalIgnoreCase) ||
+                         withoutParams.Contains(term, StringComparison.OrdinalIgnoreCase))
+                {
+                    best = Math.Min(best, 2);
+                }
+            }
+
+            return best;
+        }
+
+        return aggregated
+            .GroupBy(r => !string.IsNullOrEmpty(r.SymbolId) ? r.SymbolId : $"{r.Assembly}#{r.Name}#{r.Signature}")
+            .Select(g => g.First())
+            .OrderBy(Score)
+            .ThenBy(r => r.Name, StringComparer.OrdinalIgnoreCase)
+            .ToList();
     }
 }

@@ -13,7 +13,7 @@ public static class SearchCommand
         var docOption = new Option<string?>("--doc") { Description = "Full-text search across XML documentation comments (summary, param, returns)" };
         var scopeOption = new Option<string>("--scope") { Description = "Search scope: all (default), solution, source, dependencies, or assembly/project name", DefaultValueFactory = _ => "all" };
         var projectOption = new Option<string?>("--project") { Description = "Filter search results to a specific project name" };
-        var kindOption = new Option<string>("--kind") { Description = "Filter by symbol kind (case-insensitive, comma-separated): type, class, interface, struct, record, enum, delegate, method, constructor, property, field, event, or all", DefaultValueFactory = _ => "all" };
+        var kindOption = new Option<string>("--kind") { Description = "Filter by symbol kind (case-insensitive, comma-separated): type, member, class, interface, struct, record, enum, delegate, method, constructor, property, field, event, or all", DefaultValueFactory = _ => "all" };
         var accessOption = new Option<string>("--access") { Description = "Filter by accessibility: public (default), internal, or all", DefaultValueFactory = _ => "public" };
         var limitOption = new Option<int>("--limit") { Description = "Maximum number of results to return", DefaultValueFactory = _ => 50 };
         var offsetOption = new Option<int>("--offset") { Description = "Offset for pagination", DefaultValueFactory = _ => 0 };
@@ -59,18 +59,18 @@ public static class SearchCommand
             var format = parseResult.GetValue(globals.FormatOption) ?? GlobalOptions.GetDefaultFormat();
             var noColor = parseResult.GetValue(globals.NoColorOption);
             var useColor = ConsoleColorizer.ShouldUseColor(noColor);
-            var theme = useColor ? ColorTheme.Default : ColorTheme.None;
+            var errorTheme = ConsoleColorizer.ShouldUseErrorColor(noColor) ? ColorTheme.Default : ColorTheme.None;
 
             var hasPackage = !string.IsNullOrWhiteSpace(package);
             if (!hasPackage && (!string.IsNullOrWhiteSpace(packageVersion) || !string.IsNullOrWhiteSpace(nugetSource)))
             {
-                await OutputFormatter.WriteLocalErrorAsync("INVALID_REQUEST", "--package-version and --nuget-source require --package.", format, theme);
+                await OutputFormatter.WriteLocalErrorAsync("INVALID_REQUEST", "--package-version and --nuget-source require --package.", format, errorTheme);
                 return 1;
             }
 
             if (hasPackage && !string.IsNullOrWhiteSpace(project))
             {
-                await OutputFormatter.WriteLocalErrorAsync("INVALID_REQUEST", "--package cannot be combined with --project.", format, theme);
+                await OutputFormatter.WriteLocalErrorAsync("INVALID_REQUEST", "--package cannot be combined with --project.", format, errorTheme);
                 return 1;
             }
 
@@ -78,7 +78,7 @@ public static class SearchCommand
                 (string.Equals(scope, "source", StringComparison.OrdinalIgnoreCase) ||
                  string.Equals(scope, "solution", StringComparison.OrdinalIgnoreCase)))
             {
-                await OutputFormatter.WriteLocalErrorAsync("INVALID_REQUEST", $"--package cannot be combined with --scope {scope}.", format, theme);
+                await OutputFormatter.WriteLocalErrorAsync("INVALID_REQUEST", $"--package cannot be combined with --scope {scope}.", format, errorTheme);
                 return 1;
             }
 
@@ -89,7 +89,7 @@ public static class SearchCommand
 
             if (string.IsNullOrWhiteSpace(pattern) && string.IsNullOrWhiteSpace(doc))
             {
-                await OutputFormatter.WriteLocalErrorAsync("INVALID_REQUEST", "Either search pattern or --doc must be specified.", format, theme);
+                await OutputFormatter.WriteLocalErrorAsync("INVALID_REQUEST", "Either search pattern or --doc must be specified.", format, errorTheme);
                 return 1;
             }
 
@@ -107,6 +107,9 @@ public static class SearchCommand
                      !string.Equals(scope, "source", StringComparison.OrdinalIgnoreCase) &&
                      !string.Equals(scope, "solution", StringComparison.OrdinalIgnoreCase));
                 var solutionPath = NavDaemonClient.ResolveSolutionPath(specifiedSolution, allowStandalone: allowStandalone);
+                var effectiveWorkingDir = !NavDiscovery.IsStandalone(solutionPath)
+                    ? Path.GetDirectoryName(solutionPath) ?? Directory.GetCurrentDirectory()
+                    : Directory.GetCurrentDirectory();
                 var req = new SearchApiRequest(
                     Pattern: pattern,
                     Doc: doc,
@@ -120,7 +123,7 @@ public static class SearchCommand
                     Assembly: assembly,
                     Package: package,
                     NuGetSource: nugetSource,
-                    WorkingDirectory: Directory.GetCurrentDirectory(),
+                    WorkingDirectory: effectiveWorkingDir,
                     PackageVersion: packageVersion);
 
                 var response = await client.PostAsync<SearchApiRequest, SearchApiResponse>(
@@ -132,12 +135,12 @@ public static class SearchCommand
             }
             catch (NavClientException ex)
             {
-                await OutputFormatter.WriteNavClientErrorAsync(ex, format, theme);
+                await OutputFormatter.WriteNavClientErrorAsync(ex, format, errorTheme);
                 return 1;
             }
             catch (Exception ex)
             {
-                await OutputFormatter.WriteExceptionErrorAsync(ex, format, theme);
+                await OutputFormatter.WriteExceptionErrorAsync(ex, format, errorTheme);
                 return 1;
             }
         });

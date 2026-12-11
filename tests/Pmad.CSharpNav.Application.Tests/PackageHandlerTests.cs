@@ -494,4 +494,67 @@ public sealed class PackageHandlerTests
         resWithCandidate.WorkspaceRestored.Should().BeFalse();
         resWithCandidate.Hint.Should().Contain("Dapper@2.1.35");
     }
+
+    [Fact]
+    public async Task SearchApiHandler_FallsBackOfflineOnWorkspaceUnhealthyOrLoading_AndRethrowsOnZeroMatches()
+    {
+        var unhealthyWs = new FailingSnapshotWorkspace(
+            new NavException("WORKSPACE_UNHEALTHY", "Workspace failed to load."));
+
+        _resolver.GlobalPackagesDirectory = "/cache/nuget";
+        _resolver.FallbackPackages.Add(new ResolvedNuGetPackage(
+            "Polly",
+            "8.4.2",
+            "net8.0",
+            ["/cache/nuget/polly/8.4.2/lib/net8.0/Polly.dll"],
+            false,
+            ResolutionSource: "cache-latest"));
+        _searchEngine.PackageSearchResults =
+        [
+            new ApiDefinition("Polly.ResiliencePipeline", SymbolKind.Class, "class ResiliencePipeline", null, "Polly", true)
+        ];
+
+        var handler = new SearchApiHandler(unhealthyWs, _searchEngine, _resolver);
+        var hit = await handler.HandleAsync(new SearchApiRequest(Pattern: "ResiliencePipeline", Assembly: "Polly"));
+        hit.PackageId.Should().Be("Polly");
+        hit.Results.Should().ContainSingle(r => r.Name == "Polly.ResiliencePipeline");
+
+        // Zero fallback matches rethrows original WORKSPACE_UNHEALTHY instead of returning silent empty success
+        _searchEngine.PackageSearchResults = [];
+        Func<Task> act = () => handler.HandleAsync(new SearchApiRequest(Pattern: "NothingMatches", Assembly: "Polly"));
+        (await act.Should().ThrowAsync<NavException>()).Which.Code.Should().Be("WORKSPACE_UNHEALTHY");
+    }
+
+    [Fact]
+    public async Task SearchApiHandler_RanksFallbackMatchesAcrossMultiplePackages()
+    {
+        _workspace.ReturnNullCurrentSnapshot = true;
+        _resolver.FallbackPackages.Add(new ResolvedNuGetPackage("SubPkg", "1.0.0", "net8.0", ["SubPkg.dll"], false));
+        _resolver.FallbackPackages.Add(new ResolvedNuGetPackage("PrefPkg", "1.0.0", "net8.0", ["PrefPkg.dll"], false));
+        _resolver.FallbackPackages.Add(new ResolvedNuGetPackage("ExactPkg", "1.0.0", "net8.0", ["ExactPkg.dll"], false));
+
+        var perPackageEngine = new PerPackageApiSearchEngine(new Dictionary<string, IReadOnlyList<ApiDefinition>>(StringComparer.OrdinalIgnoreCase)
+        {
+            ["SubPkg"] = [new ApiDefinition("FooBarExactBaz", SymbolKind.Class, "class FooBarExactBaz", null, "SubPkg", true)],
+            ["PrefPkg"] = [new ApiDefinition("ExactHelper", SymbolKind.Class, "class ExactHelper", null, "PrefPkg", true)],
+            ["ExactPkg"] = [new ApiDefinition("MyApp.Exact", SymbolKind.Class, "class Exact", null, "ExactPkg", true)]
+        });
+
+        var handler = new SearchApiHandler(_workspace, perPackageEngine, _resolver);
+        var res = await handler.HandleAsync(new SearchApiRequest(Pattern: "Exact"));
+
+        res.TotalMatches.Should().Be(3);
+        res.Results.Select(r => r.Name).Should().ContainInOrder("MyApp.Exact", "ExactHelper", "FooBarExactBaz");
+    }
+
+    private sealed class PerPackageApiSearchEngine(IReadOnlyDictionary<string, IReadOnlyList<ApiDefinition>> resultsByPackage) : IApiSearchEngine
+    {
+        public Task<IReadOnlyList<ApiDefinition>> SearchAsync(IWorkspaceSnapshot snapshot, ApiSearchCriteria criteria, CancellationToken ct = default) =>
+            Task.FromResult<IReadOnlyList<ApiDefinition>>([]);
+
+        public Task<IReadOnlyList<ApiDefinition>> SearchPackageAsync(ResolvedNuGetPackage package, ApiSearchCriteria criteria, CancellationToken ct = default) =>
+            Task.FromResult(resultsByPackage.TryGetValue(package.PackageId, out var list) ? list : (IReadOnlyList<ApiDefinition>)[]);
+
+        public string GetIndexState() => "ready";
+    }
 }

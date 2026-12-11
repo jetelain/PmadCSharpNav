@@ -1,3 +1,4 @@
+using System.Collections.Concurrent;
 using System.Collections.Immutable;
 using System.Reflection.PortableExecutable;
 using System.Runtime.InteropServices;
@@ -19,12 +20,20 @@ internal sealed record PackageCompilationContext(
 /// </summary>
 internal static class AdHocPackageCompilationFactory
 {
+    private static readonly StringComparer s_pathComparer = OperatingSystem.IsWindows()
+        ? StringComparer.OrdinalIgnoreCase
+        : StringComparer.Ordinal;
+
     private static readonly Lazy<List<MetadataReference>> s_runtimeReferences = new(LoadRuntimeReferences);
+    private static readonly ConcurrentDictionary<string, Lazy<List<MetadataReference>>> s_frameworkReferencesCache = new(StringComparer.OrdinalIgnoreCase);
+
     private static readonly Lazy<CSharpCompilation> s_runtimeCompilation = new(() =>
         CSharpCompilation.Create(
             assemblyName: "RuntimeInspection",
             references: s_runtimeReferences.Value,
-            options: new CSharpCompilationOptions(OutputKind.DynamicallyLinkedLibrary)));
+            options: new CSharpCompilationOptions(
+                OutputKind.DynamicallyLinkedLibrary,
+                metadataImportOptions: MetadataImportOptions.All)));
 
     public static CSharpCompilation CreateRuntimeOnly() => s_runtimeCompilation.Value;
 
@@ -33,7 +42,7 @@ internal static class AdHocPackageCompilationFactory
         var runtimeRefs = s_runtimeReferences.Value;
         var primaryRefs = new List<(string Path, MetadataReference Reference)>();
         var depRefs = new List<(string Path, MetadataReference Reference)>();
-        var seenPaths = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        var seenPaths = new HashSet<string>(s_pathComparer);
         var packageAssemblyNames = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
 
         foreach (var dllPath in package.AssemblyPaths)
@@ -65,9 +74,22 @@ internal static class AdHocPackageCompilationFactory
             }
         }
 
-        var allRefs = new List<MetadataReference>(primaryRefs.Count + depRefs.Count + runtimeRefs.Count);
+        var extraFrameworkRefs = LoadFrameworkReferences(package.FrameworkReferences);
+        var allRefs = new List<MetadataReference>(primaryRefs.Count + depRefs.Count + extraFrameworkRefs.Count + runtimeRefs.Count);
         foreach (var (_, reference) in primaryRefs) allRefs.Add(reference);
         foreach (var (_, reference) in depRefs) allRefs.Add(reference);
+
+        foreach (var fwRef in extraFrameworkRefs)
+        {
+            if (fwRef is PortableExecutableReference pe &&
+                !string.IsNullOrWhiteSpace(pe.FilePath) &&
+                !packageAssemblyNames.Add(Path.GetFileNameWithoutExtension(pe.FilePath)))
+            {
+                continue;
+            }
+            allRefs.Add(fwRef);
+        }
+
         foreach (var runtimeRef in runtimeRefs)
         {
             if (runtimeRef is PortableExecutableReference pe &&
@@ -82,9 +104,99 @@ internal static class AdHocPackageCompilationFactory
         var compilation = CSharpCompilation.Create(
             assemblyName: "PackageInspection",
             references: allRefs,
-            options: new CSharpCompilationOptions(OutputKind.DynamicallyLinkedLibrary));
+            options: new CSharpCompilationOptions(
+                OutputKind.DynamicallyLinkedLibrary,
+                metadataImportOptions: MetadataImportOptions.All));
 
         return new PackageCompilationContext(compilation, primaryRefs, depRefs);
+    }
+
+    private static List<MetadataReference> LoadFrameworkReferences(IReadOnlyList<string>? frameworkReferences)
+    {
+        if (frameworkReferences == null || frameworkReferences.Count == 0)
+        {
+            return [];
+        }
+
+        var result = new List<MetadataReference>();
+        foreach (var fwName in frameworkReferences)
+        {
+            if (string.IsNullOrWhiteSpace(fwName) ||
+                string.Equals(fwName.Trim(), "Microsoft.NETCore.App", StringComparison.OrdinalIgnoreCase))
+            {
+                continue;
+            }
+
+            var lazyRefs = s_frameworkReferencesCache.GetOrAdd(
+                fwName.Trim(),
+                static name => new Lazy<List<MetadataReference>>(() => LoadSharedFrameworkReferences(name)));
+            result.AddRange(lazyRefs.Value);
+        }
+
+        return result;
+    }
+
+    private static List<MetadataReference> LoadSharedFrameworkReferences(string frameworkName)
+    {
+        var refs = new List<MetadataReference>();
+        var runtimeDir = RuntimeEnvironment.GetRuntimeDirectory();
+        if (string.IsNullOrWhiteSpace(runtimeDir))
+        {
+            return refs;
+        }
+
+        try
+        {
+            var netCoreAppDir = Directory.GetParent(runtimeDir.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar));
+            var sharedRoot = netCoreAppDir?.Parent;
+            if (sharedRoot == null || !sharedRoot.Exists)
+            {
+                return refs;
+            }
+
+            var targetFwRoot = Path.Combine(sharedRoot.FullName, frameworkName);
+            if (!Directory.Exists(targetFwRoot))
+            {
+                return refs;
+            }
+
+            var runtimeVerName = netCoreAppDir!.Name;
+            var exactVerDir = Path.Combine(targetFwRoot, runtimeVerName);
+            var selectedVerDir = Directory.Exists(exactVerDir)
+                ? exactVerDir
+                : Directory.EnumerateDirectories(targetFwRoot)
+                    .OrderByDescending(d => Path.GetFileName(d), StringComparer.OrdinalIgnoreCase)
+                    .FirstOrDefault();
+
+            if (string.IsNullOrWhiteSpace(selectedVerDir) || !Directory.Exists(selectedVerDir))
+            {
+                return refs;
+            }
+
+            foreach (var dllPath in Directory.EnumerateFiles(selectedVerDir, "*.dll", SearchOption.TopDirectoryOnly)
+                         .OrderBy(p => p, StringComparer.OrdinalIgnoreCase))
+            {
+                if (!IsManagedAssembly(dllPath))
+                {
+                    continue;
+                }
+
+                try
+                {
+                    refs.Add(MetadataReference.CreateFromFile(dllPath));
+                }
+                catch
+                {
+                    // Skip unreadable shared framework assemblies
+                }
+            }
+        }
+        catch
+        {
+            // Best effort shared framework discovery
+        }
+
+        return refs;
     }
 
     private static PortableExecutableReference? TryLoadInMemoryReference(string dllPath)
@@ -124,7 +236,8 @@ internal static class AdHocPackageCompilationFactory
             return refs;
         }
 
-        foreach (var dllPath in Directory.EnumerateFiles(runtimeDir, "*.dll", SearchOption.TopDirectoryOnly))
+        foreach (var dllPath in Directory.EnumerateFiles(runtimeDir, "*.dll", SearchOption.TopDirectoryOnly)
+                     .OrderBy(p => p, StringComparer.OrdinalIgnoreCase))
         {
             if (!IsManagedAssembly(dllPath))
             {
@@ -144,7 +257,7 @@ internal static class AdHocPackageCompilationFactory
         return refs;
     }
 
-    private static bool IsManagedAssembly(string dllPath)
+    internal static bool IsManagedAssembly(string dllPath)
     {
         try
         {

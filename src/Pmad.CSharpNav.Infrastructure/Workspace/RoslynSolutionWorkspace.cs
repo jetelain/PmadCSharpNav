@@ -15,6 +15,10 @@ namespace Pmad.CSharpNav.Infrastructure.Workspace;
 /// </summary>
 public sealed class RoslynSolutionWorkspace : ISolutionWorkspace, IDisposable
 {
+    private static readonly StringComparer s_pathComparer = OperatingSystem.IsWindows()
+        ? StringComparer.OrdinalIgnoreCase
+        : StringComparer.Ordinal;
+
     private readonly string _targetPath;
     private readonly SemaphoreSlim _updateLock = new(1, 1);
     private readonly object _workspaceSwapLock = new();
@@ -57,25 +61,13 @@ public sealed class RoslynSolutionWorkspace : ISolutionWorkspace, IDisposable
     public async Task InitializeAsync(CancellationToken ct = default)
     {
         using var linkedCts = CreateDisposeLinkedCts(ct);
+        var lockAcquired = false;
 
-        _state = "loading";
         try
         {
-            var initialMeta = WorkspaceProjectInspector.Inspect(_targetPath, Path.GetDirectoryName(_targetPath));
-            if (initialMeta.ProjectFiles.Count > 0)
-            {
-                Volatile.Write(ref _lastRestoreInfo, initialMeta.RestoreInfo);
-            }
-        }
-        catch
-        {
-            // Best effort pre-check before MSBuildWorkspace opens the solution
-        }
+            await _updateLock.WaitAsync(linkedCts.Token);
+            lockAcquired = true;
 
-        RoslynLocator.EnsureRegistered();
-        await _updateLock.WaitAsync(linkedCts.Token);
-        try
-        {
             if (Volatile.Read(ref _currentSnapshot) != null)
             {
                 _state = "ready";
@@ -83,20 +75,55 @@ public sealed class RoslynSolutionWorkspace : ISolutionWorkspace, IDisposable
                 return;
             }
 
+            _state = "loading";
+            try
+            {
+                var initialMeta = WorkspaceProjectInspector.Inspect(_targetPath, Path.GetDirectoryName(_targetPath));
+                if (initialMeta.ProjectFiles.Count > 0)
+                {
+                    Volatile.Write(ref _lastRestoreInfo, initialMeta.RestoreInfo);
+                }
+            }
+            catch
+            {
+                // Best effort pre-check before MSBuildWorkspace opens the solution
+            }
+
+            RoslynLocator.EnsureRegistered();
             await LoadSolutionInternalAsync(linkedCts.Token);
             _state = "ready";
             _initTcs.TrySetResult();
+        }
+        catch (OperationCanceledException oce)
+        {
+            _state = Volatile.Read(ref _currentSnapshot) != null ? "ready" : "unhealthy";
+            if (Volatile.Read(ref _disposed) != 0)
+            {
+                _initTcs.TrySetException(new ObjectDisposedException(nameof(RoslynSolutionWorkspace)));
+            }
+            else
+            {
+                _initTcs.TrySetCanceled(oce.CancellationToken);
+            }
+            throw;
         }
         catch (Exception ex)
         {
             _state = "unhealthy";
             try
             {
+                var collected = ex.Data["MsbuildDiagnostics"] as string[];
+                var allDiagnostics = collected is { Length: > 0 }
+                    ? [.. collected, ex.Message]
+                    : new[] { ex.Message };
                 var fallbackMeta = WorkspaceProjectInspector.Inspect(
                     _targetPath,
                     Path.GetDirectoryName(_targetPath),
-                    msbuildDiagnostics: [ex.Message]);
-                Volatile.Write(ref _lastRestoreInfo, fallbackMeta.RestoreInfo);
+                    msbuildDiagnostics: allDiagnostics);
+                if (fallbackMeta.ProjectFiles.Count > 0 || fallbackMeta.RestoreInfo.Diagnostics is { Count: > 0 })
+                {
+                    Volatile.Write(ref _lastRestoreInfo, fallbackMeta.RestoreInfo);
+                }
             }
             catch
             {
@@ -107,7 +134,10 @@ public sealed class RoslynSolutionWorkspace : ISolutionWorkspace, IDisposable
         }
         finally
         {
-            ReleaseLockSafely();
+            if (lockAcquired)
+            {
+                ReleaseLockSafely();
+            }
         }
     }
 
@@ -119,19 +149,27 @@ public sealed class RoslynSolutionWorkspace : ISolutionWorkspace, IDisposable
             return snapshot;
         }
 
-        // Workspace still initializing: wait up to bounded timeout
-        using var timeoutCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        // Workspace still initializing: wait up to bounded timeout (also respects workspace disposal)
+        using var timeoutCts = CreateDisposeLinkedCts(ct);
         timeoutCts.CancelAfter(TimeSpan.FromSeconds(25));
 
         try
         {
             await _initTcs.Task.WaitAsync(timeoutCts.Token);
         }
+        catch (OperationCanceledException) when (Volatile.Read(ref _disposed) != 0 && !ct.IsCancellationRequested)
+        {
+            throw new ObjectDisposedException(nameof(RoslynSolutionWorkspace));
+        }
         catch (OperationCanceledException) when (!ct.IsCancellationRequested)
         {
             throw new Pmad.CSharpNav.Application.Exceptions.NavException(
                 "WORKSPACE_LOADING",
                 "Workspace is currently loading. Please retry shortly.");
+        }
+        catch (ObjectDisposedException)
+        {
+            throw new ObjectDisposedException(nameof(RoslynSolutionWorkspace));
         }
         catch (Exception ex) when (!ct.IsCancellationRequested)
         {
@@ -284,6 +322,17 @@ public sealed class RoslynSolutionWorkspace : ISolutionWorkspace, IDisposable
             await LoadSolutionInternalAsync(linkedCts.Token);
             _state = "ready";
         }
+        catch (OperationCanceledException)
+        {
+            var current = Volatile.Read(ref _currentSnapshot);
+            if (current != null)
+            {
+                Volatile.Write(ref _currentSnapshot, current.WithIsStale(isStale: true, restoreInfo: current.RestoreInfo));
+            }
+
+            _state = current != null ? "ready" : "unhealthy";
+            throw;
+        }
         catch (Exception ex)
         {
             var current = Volatile.Read(ref _currentSnapshot);
@@ -291,11 +340,18 @@ public sealed class RoslynSolutionWorkspace : ISolutionWorkspace, IDisposable
             {
                 try
                 {
+                    var collected = ex.Data["MsbuildDiagnostics"] as string[];
+                    var allDiagnostics = collected is { Length: > 0 }
+                        ? [.. collected, ex.Message]
+                        : new[] { ex.Message };
                     var fallbackMeta = WorkspaceProjectInspector.Inspect(
                         _targetPath,
                         Path.GetDirectoryName(_targetPath),
-                        msbuildDiagnostics: [ex.Message]);
-                    Volatile.Write(ref _lastRestoreInfo, fallbackMeta.RestoreInfo);
+                        msbuildDiagnostics: allDiagnostics);
+                    if (fallbackMeta.ProjectFiles.Count > 0 || fallbackMeta.RestoreInfo.Diagnostics is { Count: > 0 })
+                    {
+                        Volatile.Write(ref _lastRestoreInfo, fallbackMeta.RestoreInfo);
+                    }
                 }
                 catch
                 {
@@ -304,8 +360,8 @@ public sealed class RoslynSolutionWorkspace : ISolutionWorkspace, IDisposable
             }
             else
             {
-                // Preserve existing solution's RestoreInfo (never mark an unrestored loaded snapshot as restored)
-                Volatile.Write(ref _currentSnapshot, current.WithIsStale(isStale: false, restoreInfo: current.RestoreInfo));
+                // Preserve existing snapshot as stale since the reload attempt failed
+                Volatile.Write(ref _currentSnapshot, current.WithIsStale(isStale: true, restoreInfo: current.RestoreInfo));
             }
 
             _state = current != null ? "ready" : "unhealthy";
@@ -319,6 +375,8 @@ public sealed class RoslynSolutionWorkspace : ISolutionWorkspace, IDisposable
 
     public Task<WorkspaceStatusResponse> GetStatusAsync(CancellationToken ct = default)
     {
+        ct.ThrowIfCancellationRequested();
+
         var snapshot = Volatile.Read(ref _currentSnapshot);
         var restoreInfo = snapshot?.RestoreInfo ?? Volatile.Read(ref _lastRestoreInfo);
         if (restoreInfo == null && File.Exists(_targetPath))
@@ -353,12 +411,16 @@ public sealed class RoslynSolutionWorkspace : ISolutionWorkspace, IDisposable
             restoreHint = $"{prefix} Run 'dotnet restore' then 'csnav server reload', or pass --package <PackageId> to inspect cached NuGet packages offline.";
         }
 
+        var cacheStatus = _state == "unhealthy"
+            ? "Unhealthy"
+            : (snapshot == null ? "Loading" : (snapshot.IsStale ? "Stale" : "Ready"));
+
         var status = new WorkspaceStatusResponse(
             SolutionName: solutionName,
             SolutionPath: _targetPath,
             ProjectCount: projectCount,
             MemoryUsageBytes: memoryBytes,
-            CacheStatus: _state == "unhealthy" ? "Unhealthy" : "Ready",
+            CacheStatus: cacheStatus,
             SnapshotVersion: version,
             StartedAt: _startedAt,
             State: _state == "unhealthy" ? "unhealthy" : (snapshot == null ? "loading" : (snapshot.IsStale ? "reloading" : "ready")),
@@ -375,9 +437,9 @@ public sealed class RoslynSolutionWorkspace : ISolutionWorkspace, IDisposable
     private async Task LoadSolutionInternalAsync(CancellationToken ct)
     {
         var newWorkspace = MSBuildWorkspace.Create();
+        var diagnostics = new ConcurrentBag<string>();
         try
         {
-            var diagnostics = new ConcurrentBag<string>();
             using var failedSubscription = newWorkspace.RegisterWorkspaceFailedHandler(e =>
             {
                 if (!string.IsNullOrWhiteSpace(e.Diagnostic?.Message))
@@ -417,7 +479,7 @@ public sealed class RoslynSolutionWorkspace : ISolutionWorkspace, IDisposable
                 if (Volatile.Read(ref _disposed) != 0)
                 {
                     newWorkspace.Dispose();
-                    return;
+                    throw new ObjectDisposedException(nameof(RoslynSolutionWorkspace));
                 }
 
                 oldWorkspace = Interlocked.Exchange(ref _workspace, newWorkspace);
@@ -435,17 +497,33 @@ public sealed class RoslynSolutionWorkspace : ISolutionWorkspace, IDisposable
 
             oldWorkspace?.Dispose();
         }
-        catch
+        catch (Exception ex)
         {
+            if (!diagnostics.IsEmpty && ex is not OperationCanceledException)
+            {
+                ex.Data["MsbuildDiagnostics"] = diagnostics.ToArray();
+            }
             newWorkspace.Dispose();
             throw;
         }
     }
 
-    private static readonly ConcurrentDictionary<string, XmlDocumentationProvider> _docProviderCache = new(StringComparer.OrdinalIgnoreCase);
+    private static readonly ConcurrentDictionary<string, XmlDocumentationProvider> _docProviderCache = new(s_pathComparer);
+    private static readonly ConcurrentDictionary<string, string?> _resolvedXmlPathCache = new(s_pathComparer);
+
+    private sealed class PeRefCacheComparer : IEqualityComparer<(string FilePath, MetadataReferenceProperties Properties)>
+    {
+        public bool Equals((string FilePath, MetadataReferenceProperties Properties) x, (string FilePath, MetadataReferenceProperties Properties) y) =>
+            s_pathComparer.Equals(x.FilePath, y.FilePath) && x.Properties.Equals(y.Properties);
+
+        public int GetHashCode((string FilePath, MetadataReferenceProperties Properties) obj) =>
+            HashCode.Combine(s_pathComparer.GetHashCode(obj.FilePath), obj.Properties);
+    }
 
     public static Solution AttachXmlDocumentationProviders(Solution solution)
     {
+        var peRefCache = new Dictionary<(string FilePath, MetadataReferenceProperties Properties), PortableExecutableReference>(new PeRefCacheComparer());
+
         foreach (var project in solution.Projects)
         {
             var newReferences = new List<MetadataReference>();
@@ -456,14 +534,28 @@ public sealed class RoslynSolutionWorkspace : ISolutionWorkspace, IDisposable
                 if (reference is PortableExecutableReference peRef &&
                     !string.IsNullOrWhiteSpace(peRef.FilePath))
                 {
+                    var key = (peRef.FilePath, peRef.Properties);
+                    if (peRefCache.TryGetValue(key, out var cachedRef))
+                    {
+                        newReferences.Add(cachedRef);
+                        if (!ReferenceEquals(cachedRef, peRef))
+                        {
+                            modified = true;
+                        }
+                        continue;
+                    }
+
                     var docProvider = GetDocumentationProvider(peRef.FilePath);
                     if (docProvider != null)
                     {
                         var newRef = MetadataReference.CreateFromFile(peRef.FilePath, peRef.Properties, docProvider);
+                        peRefCache[key] = newRef;
                         newReferences.Add(newRef);
                         modified = true;
                         continue;
                     }
+
+                    peRefCache[key] = peRef;
                 }
 
                 newReferences.Add(reference);
@@ -505,45 +597,48 @@ public sealed class RoslynSolutionWorkspace : ISolutionWorkspace, IDisposable
 
     private static string? ResolveXmlDocumentationPath(string dllPath)
     {
-        var xmlPath = Path.ChangeExtension(dllPath, ".xml");
-        if (File.Exists(xmlPath))
+        return _resolvedXmlPathCache.GetOrAdd(dllPath, static path =>
         {
-            return xmlPath;
-        }
-
-        var dir = Path.GetDirectoryName(dllPath);
-        if (dir != null)
-        {
-            var baseName = Path.GetFileNameWithoutExtension(dllPath) + ".xml";
-            if (!OperatingSystem.IsWindows() && Directory.Exists(dir))
+            var xmlPath = Path.ChangeExtension(path, ".xml");
+            if (File.Exists(xmlPath))
             {
-                var ciDirect = Directory.EnumerateFiles(dir, "*", SearchOption.TopDirectoryOnly)
-                    .FirstOrDefault(f => string.Equals(Path.GetFileName(f), baseName, StringComparison.OrdinalIgnoreCase));
-                if (ciDirect != null)
+                return xmlPath;
+            }
+
+            var dir = Path.GetDirectoryName(path);
+            if (dir != null)
+            {
+                var baseName = Path.GetFileNameWithoutExtension(path) + ".xml";
+                if (!OperatingSystem.IsWindows() && Directory.Exists(dir))
                 {
-                    return ciDirect;
+                    var ciDirect = Directory.EnumerateFiles(dir, "*", SearchOption.TopDirectoryOnly)
+                        .FirstOrDefault(f => string.Equals(Path.GetFileName(f), baseName, StringComparison.OrdinalIgnoreCase));
+                    if (ciDirect != null)
+                    {
+                        return ciDirect;
+                    }
+                }
+
+                var enDir = Path.Combine(dir, "en");
+                var enXml = Path.Combine(enDir, baseName);
+                if (File.Exists(enXml))
+                {
+                    return enXml;
+                }
+
+                if (!OperatingSystem.IsWindows() && Directory.Exists(enDir))
+                {
+                    var ciEn = Directory.EnumerateFiles(enDir, "*", SearchOption.TopDirectoryOnly)
+                        .FirstOrDefault(f => string.Equals(Path.GetFileName(f), baseName, StringComparison.OrdinalIgnoreCase));
+                    if (ciEn != null)
+                    {
+                        return ciEn;
+                    }
                 }
             }
 
-            var enDir = Path.Combine(dir, "en");
-            var enXml = Path.Combine(enDir, baseName);
-            if (File.Exists(enXml))
-            {
-                return enXml;
-            }
-
-            if (!OperatingSystem.IsWindows() && Directory.Exists(enDir))
-            {
-                var ciEn = Directory.EnumerateFiles(enDir, "*", SearchOption.TopDirectoryOnly)
-                    .FirstOrDefault(f => string.Equals(Path.GetFileName(f), baseName, StringComparison.OrdinalIgnoreCase));
-                if (ciEn != null)
-                {
-                    return ciEn;
-                }
-            }
-        }
-
-        return null;
+            return null;
+        });
     }
 
     private static Project? FindOwningProject(Solution solution, string filePath)
@@ -576,6 +671,7 @@ public sealed class RoslynSolutionWorkspace : ISolutionWorkspace, IDisposable
         if (Interlocked.Exchange(ref _disposed, 1) != 0) return;
 
         try { _disposeCts.Cancel(); } catch { }
+        _initTcs.TrySetException(new ObjectDisposedException(nameof(RoslynSolutionWorkspace)));
         _disposeCts.Dispose();
         MSBuildWorkspace? workspaceToDispose;
         lock (_workspaceSwapLock)
@@ -583,5 +679,6 @@ public sealed class RoslynSolutionWorkspace : ISolutionWorkspace, IDisposable
             workspaceToDispose = Interlocked.Exchange(ref _workspace, null);
         }
         workspaceToDispose?.Dispose();
+        try { _updateLock.Dispose(); } catch { }
     }
 }
