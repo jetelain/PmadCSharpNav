@@ -16,7 +16,7 @@ using DomainSymbolKind = Pmad.CSharpNav.Domain.SymbolKind;
 
 namespace Pmad.CSharpNav.Infrastructure.Tests;
 
-public sealed class NuGetPackageReviewRound3Tests : IDisposable
+public sealed class NuGetPackageFrameworkAndDaemonTests : IDisposable
 {
     private readonly string _tempRoot;
     private readonly string _feedDir;
@@ -24,7 +24,7 @@ public sealed class NuGetPackageReviewRound3Tests : IDisposable
     private readonly string _nugetPackagesDir;
     private readonly NuGetPackageResolver _resolver;
 
-    public NuGetPackageReviewRound3Tests()
+    public NuGetPackageFrameworkAndDaemonTests()
     {
         RoslynLocator.EnsureRegistered();
         _tempRoot = Path.Combine(Path.GetTempPath(), "csnav_round3_" + Guid.NewGuid().ToString("N"));

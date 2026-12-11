@@ -15,7 +15,7 @@ using Pmad.CSharpNav.Infrastructure.Workspace;
 
 namespace Pmad.CSharpNav.Infrastructure.Tests;
 
-public sealed class NuGetPackageReviewFixTests : IDisposable
+public sealed class NuGetPackageExtractionAndSourceTests : IDisposable
 {
     private readonly string _tempRoot;
     private readonly string _feedDir;
@@ -23,7 +23,7 @@ public sealed class NuGetPackageReviewFixTests : IDisposable
     private readonly string _nugetPackagesDir;
     private readonly NuGetPackageResolver _resolver;
 
-    public NuGetPackageReviewFixTests()
+    public NuGetPackageExtractionAndSourceTests()
     {
         RoslynLocator.EnsureRegistered();
         _tempRoot = Path.Combine(Path.GetTempPath(), "csnav_review_fixes_" + Guid.NewGuid().ToString("N"));

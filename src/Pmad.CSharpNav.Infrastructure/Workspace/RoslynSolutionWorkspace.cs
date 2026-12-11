@@ -676,6 +676,7 @@ public sealed class RoslynSolutionWorkspace : ISolutionWorkspace, IDisposable
     {
         if (Interlocked.Exchange(ref _disposed, 1) != 0) return;
 
+        // Best effort: dispose must never throw (CTS may already be disposed or a callback may fail).
         try { _disposeCts.Cancel(); } catch { }
         _initTcs.TrySetException(new ObjectDisposedException(nameof(RoslynSolutionWorkspace)));
         _disposeCts.Dispose();
@@ -685,6 +686,7 @@ public sealed class RoslynSolutionWorkspace : ISolutionWorkspace, IDisposable
             workspaceToDispose = Interlocked.Exchange(ref _workspace, null);
         }
         workspaceToDispose?.Dispose();
+        // Best effort: dispose must never throw (lock may already be disposed).
         try { _updateLock.Dispose(); } catch { }
     }
 }
