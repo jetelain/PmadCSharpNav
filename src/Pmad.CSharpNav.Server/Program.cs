@@ -37,7 +37,10 @@ for (int i = 0; i < args.Length; i++)
     }
     else if (args[i] is "--timeout-minutes" && i + 1 < args.Length && int.TryParse(args[++i], out var t))
     {
-        timeoutMinutes = t;
+        if (t > 0)
+        {
+            timeoutMinutes = t;
+        }
     }
     else if (args[i] is "--token" && i + 1 < args.Length)
     {
@@ -55,10 +58,11 @@ else
 {
     if (string.IsNullOrWhiteSpace(solutionPath))
     {
-        // Search current directory upward for solution
-        solutionPath = Directory.GetFiles(Directory.GetCurrentDirectory(), "*.slnx").FirstOrDefault()
-                       ?? Directory.GetFiles(Directory.GetCurrentDirectory(), "*.sln").FirstOrDefault()
-                       ?? Directory.GetFiles(Directory.GetCurrentDirectory(), "*.csproj").FirstOrDefault();
+        // Search current directory for solution/project deterministically
+        var cwd = Directory.GetCurrentDirectory();
+        solutionPath = Directory.GetFiles(cwd, "*.slnx").OrderBy(p => p, StringComparer.OrdinalIgnoreCase).FirstOrDefault()
+                       ?? Directory.GetFiles(cwd, "*.sln").OrderBy(p => p, StringComparer.OrdinalIgnoreCase).FirstOrDefault()
+                       ?? Directory.GetFiles(cwd, "*.csproj").OrderBy(p => p, StringComparer.OrdinalIgnoreCase).FirstOrDefault();
 
         if (solutionPath == null)
         {
@@ -139,17 +143,19 @@ app.Use(async (context, next) =>
     await next(context);
 });
 
-// Global exception handling & query timeout (90s for package/NuGet operations, 30s otherwise)
+// Global exception handling & query timeout (120s for reload, 90s for package/NuGet operations, 30s otherwise)
 app.Use(async (context, next) =>
 {
     var clientAborted = context.RequestAborted;
     var path = context.Request.Path.Value ?? string.Empty;
-    var timeout = path.StartsWith("/api/packages/", StringComparison.OrdinalIgnoreCase) ||
-                  path.Equals("/api/api-search", StringComparison.OrdinalIgnoreCase) ||
-                  path.Equals("/api/explore", StringComparison.OrdinalIgnoreCase) ||
-                  path.Equals("/api/decompile", StringComparison.OrdinalIgnoreCase)
-        ? TimeSpan.FromSeconds(90)
-        : TimeSpan.FromSeconds(30);
+    var timeout = path.Equals("/api/reload", StringComparison.OrdinalIgnoreCase)
+        ? TimeSpan.FromSeconds(120)
+        : (path.StartsWith("/api/packages/", StringComparison.OrdinalIgnoreCase) ||
+           path.Equals("/api/api-search", StringComparison.OrdinalIgnoreCase) ||
+           path.Equals("/api/explore", StringComparison.OrdinalIgnoreCase) ||
+           path.Equals("/api/decompile", StringComparison.OrdinalIgnoreCase)
+            ? TimeSpan.FromSeconds(90)
+            : TimeSpan.FromSeconds(30));
 
     using var timeoutCts = CancellationTokenSource.CreateLinkedTokenSource(clientAborted);
     timeoutCts.CancelAfter(timeout);
@@ -158,6 +164,13 @@ app.Use(async (context, next) =>
     try
     {
         await next(context);
+    }
+    catch (OperationCanceledException) when (clientAborted.IsCancellationRequested)
+    {
+        if (!context.Response.HasStarted)
+        {
+            context.Response.StatusCode = 499;
+        }
     }
     catch (OperationCanceledException) when (timeoutCts.IsCancellationRequested && !clientAborted.IsCancellationRequested && !context.Response.HasStarted)
     {
@@ -169,7 +182,7 @@ app.Use(async (context, next) =>
             Code: "QUERY_TIMEOUT");
         await context.Response.WriteAsync(NavJsonSerializer.Serialize(errResponse));
     }
-    catch (NavException ex)
+    catch (NavException ex) when (!context.Response.HasStarted)
     {
         context.Response.StatusCode = StatusCodes.Status400BadRequest;
         context.Response.ContentType = "application/json";
@@ -183,8 +196,9 @@ app.Use(async (context, next) =>
             NuGetPackagesPath: ex.NuGetPackagesPath);
         await context.Response.WriteAsync(NavJsonSerializer.Serialize(errResponse));
     }
-    catch (Exception ex)
+    catch (Exception ex) when (!context.Response.HasStarted)
     {
+        Program.LogUnhandledRequestException(app.Logger, ex, path, ex.Message);
         context.Response.StatusCode = StatusCodes.Status500InternalServerError;
         context.Response.ContentType = "application/json";
         var errResponse = new ErrorResponse(
@@ -192,6 +206,10 @@ app.Use(async (context, next) =>
             Message: ex.Message,
             Code: "INTERNAL_ERROR");
         await context.Response.WriteAsync(NavJsonSerializer.Serialize(errResponse));
+    }
+    finally
+    {
+        context.RequestAborted = clientAborted;
     }
 });
 
@@ -251,9 +269,18 @@ app.MapPost("/api/shutdown", (IHostApplicationLifetime lifetime) =>
 
 // Lifecycle hooks: write discovery file on start, initialize workspace, cleanup on stop
 var lifetime = app.Services.GetRequiredService<IHostApplicationLifetime>();
-DebouncedFileWatcher? watcher = !isStandalone
-    ? new DebouncedFileWatcher(Path.GetDirectoryName(solutionPath)!, workspace)
-    : null;
+DebouncedFileWatcher? watcher = null;
+if (!isStandalone)
+{
+    try
+    {
+        watcher = new DebouncedFileWatcher(Path.GetDirectoryName(solutionPath)!, workspace);
+    }
+    catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+    {
+        SafeConsoleError($"[csnav] File watcher unavailable: {ex.Message}");
+    }
+}
 
 // On POSIX systems, ignore SIGHUP so closing the invoking terminal or container session does not kill the daemon
 using PosixSignalRegistration? sighupRegistration = RegisterSighupHandler();
@@ -297,11 +324,24 @@ lifetime.ApplicationStarted.Register(() =>
     {
         try
         {
+            var stoppingToken = lifetime.ApplicationStopping;
+            if (stoppingToken.IsCancellationRequested)
+            {
+                return;
+            }
+
             // Write discovery file immediately so CLI and health checks can connect while loading
             await NavDiscovery.WriteDiscoveryFileAsync(
                 solutionPath,
                 uri.Port,
-                securityOptions.ExpectedToken);
+                securityOptions.ExpectedToken,
+                stoppingToken);
+
+            if (stoppingToken.IsCancellationRequested)
+            {
+                NavDiscovery.DeleteDiscoveryFile(solutionPath, Environment.ProcessId);
+                return;
+            }
 
             SafeConsoleError($"[csnav] Daemon started on port {uri.Port} for {solutionPath}");
             Program.LogDaemonStarted(app.Logger, uri.Port, solutionPath);
@@ -371,6 +411,9 @@ public partial class Program
 
     [LoggerMessage(EventId = 14, Level = LogLevel.Error, Message = "Daemon terminated unexpectedly: {message}")]
     public static partial void LogDaemonTerminatedUnexpectedly(ILogger logger, Exception ex, string message);
+
+    [LoggerMessage(EventId = 15, Level = LogLevel.Error, Message = "Unhandled exception processing request {path}: {message}")]
+    public static partial void LogUnhandledRequestException(ILogger logger, Exception ex, string path, string message);
 }
 
 sealed class FileLoggerProvider : ILoggerProvider

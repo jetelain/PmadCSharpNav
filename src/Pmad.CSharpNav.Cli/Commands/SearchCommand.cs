@@ -68,6 +68,20 @@ public static class SearchCommand
                 return 1;
             }
 
+            if (hasPackage && !string.IsNullOrWhiteSpace(project))
+            {
+                await OutputFormatter.WriteLocalErrorAsync("INVALID_REQUEST", "--package cannot be combined with --project.", format, theme);
+                return 1;
+            }
+
+            if (hasPackage &&
+                (string.Equals(scope, "source", StringComparison.OrdinalIgnoreCase) ||
+                 string.Equals(scope, "solution", StringComparison.OrdinalIgnoreCase)))
+            {
+                await OutputFormatter.WriteLocalErrorAsync("INVALID_REQUEST", $"--package cannot be combined with --scope {scope}.", format, theme);
+                return 1;
+            }
+
             if (hasPackage && string.IsNullOrWhiteSpace(pattern) && string.IsNullOrWhiteSpace(doc))
             {
                 pattern = "*";
@@ -81,8 +95,14 @@ public static class SearchCommand
 
             try
             {
+                var fallbackAsm = !string.IsNullOrWhiteSpace(assembly)
+                    ? assembly
+                    : (!string.Equals(scope, "all", StringComparison.OrdinalIgnoreCase) &&
+                       !string.Equals(scope, "dependencies", StringComparison.OrdinalIgnoreCase)
+                        ? scope
+                        : null);
                 var allowStandalone = hasPackage ||
-                    (!string.IsNullOrWhiteSpace(assembly) &&
+                    (!string.IsNullOrWhiteSpace(fallbackAsm) &&
                      string.IsNullOrWhiteSpace(project) &&
                      !string.Equals(scope, "source", StringComparison.OrdinalIgnoreCase) &&
                      !string.Equals(scope, "solution", StringComparison.OrdinalIgnoreCase));
@@ -117,7 +137,7 @@ public static class SearchCommand
             }
             catch (Exception ex)
             {
-                await Console.Error.WriteLineAsync($"{theme.Error("Error:")} {ex.Message}");
+                await OutputFormatter.WriteExceptionErrorAsync(ex, format, theme);
                 return 1;
             }
         });

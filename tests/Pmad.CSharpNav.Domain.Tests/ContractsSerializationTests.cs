@@ -4,6 +4,7 @@ using Xunit;
 
 namespace Pmad.CSharpNav.Domain.Tests;
 
+[Collection("EnvironmentSensitive")]
 public class ContractsSerializationTests
 {
     [Fact]
@@ -354,5 +355,30 @@ public class ContractsSerializationTests
         var json = NavJsonSerializer.Serialize(status);
         json.Should().Contain("\"totalProjectCount\":1");
         NavJsonSerializer.Deserialize<WorkspaceStatusResponse>(json).Should().BeEquivalentTo(status);
+    }
+
+    [Fact]
+    public async Task NavDiscovery_WriteDiscoveryFileAsync_WritesAtomically_WithoutLeavingTempFiles()
+    {
+        var fakeSln = Path.Combine(Path.GetTempPath(), "csnav_atomic_test_" + Guid.NewGuid().ToString("N") + ".sln");
+        try
+        {
+            await NavDiscovery.WriteDiscoveryFileAsync(fakeSln, port: 51235, token: "atomic-token");
+            var discoveryPath = NavDiscovery.GetDiscoveryFilePath(fakeSln);
+            File.Exists(discoveryPath).Should().BeTrue();
+
+            var readBack = await NavDiscovery.ReadDiscoveryFileAsync(fakeSln);
+            readBack.Should().NotBeNull();
+            readBack!.Port.Should().Be(51235);
+            readBack.Token.Should().Be("atomic-token");
+
+            var hash = NavDiscovery.ComputeSolutionHash(fakeSln);
+            var serversDir = NavDiscovery.GetServersDirectory();
+            Directory.EnumerateFiles(serversDir, $"{hash}.json.*.tmp").Should().BeEmpty();
+        }
+        finally
+        {
+            NavDiscovery.DeleteDiscoveryFile(fakeSln);
+        }
     }
 }

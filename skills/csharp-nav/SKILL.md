@@ -304,8 +304,8 @@ When `--format json` is used, list-returning commands (`search`, `definition`, `
 | `truncated` | `bool` | `true` when additional items exist beyond this page (`offset + count < total` or more feed items exist). |
 | `nextOffset` | `int?` | Exact value to pass to `--offset <nextOffset>` for the next page (present when `truncated: true`, omitted when `false`). |
 | `indexState` | `string` | (`search` only) `"ready"` when external assembly indexing is complete. |
-| `snapshotVersion` | `long?` | Monotonically increasing workspace snapshot version (omitted in standalone mode). |
-| `stale` | `bool?` | `true` only while a background workspace reload is in progress; omitted otherwise. |
+| `snapshotVersion` | `long?` | Monotonically increasing workspace snapshot version (omitted in standalone mode and on `packages`). |
+| `stale` | `bool?` | `true` only while a background workspace reload is in progress; omitted otherwise (including on `packages`). |
 | `packageId` / `packageVersion` / `targetFramework` / `packageVersionSource` | `string?` | (`search`, `inspect`, `decompile`) Resolved NuGet package metadata when inspecting `--package` or offline `NUGET_PACKAGES` fallback. |
 | `hint` / `workspaceRestored` / `nuGetPackagesPath` | `string?` / `bool?` | (`search` on unrestored workspace miss) Actionable restore/offline fallback diagnostics. |
 
@@ -360,7 +360,7 @@ When a repository has **not** been restored (`obj/project.assets.json` is missin
 
 ## Common Pitfalls & Gotchas
 
-1. **Arguments are named flags, not positionals** (except `search <pattern>`, `packages <query>`, and `readme <package>`):
+1. **Arguments are named flags, not positionals** (except `search <pattern>`, `package search <query>` / `packages <query>`, and `package readme <package>` / `readme <package>`):
    - ❌ `csnav references "OrderService"` (fails)
    - ✅ `csnav references --symbol "OrderService"`
    - ✅ `csnav inspect --type "OrderService"`

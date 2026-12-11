@@ -1,3 +1,4 @@
+using System.Runtime.ExceptionServices;
 using Pmad.CSharpNav.Application.Exceptions;
 using Pmad.CSharpNav.Application.Ports;
 using Pmad.CSharpNav.Contracts;
@@ -61,7 +62,7 @@ public sealed class DecompileMemberHandler
             var pkgDecompiled = await _decompiler.DecompileAsync(null, pkgCriteria, ct);
             if (pkgDecompiled == null)
             {
-                var target = request.Type ?? request.Symbol ?? "(unknown)";
+                var target = FormatTargetDescription(request);
                 var cacheNote = !string.IsNullOrWhiteSpace(resolvedPackage.NuGetPackagesPath)
                     ? $"; NUGET_PACKAGES: '{resolvedPackage.NuGetPackagesPath}'"
                     : string.Empty;
@@ -94,12 +95,14 @@ public sealed class DecompileMemberHandler
         }
 
         IWorkspaceSnapshot? snapshot = null;
+        Exception? workspaceException = null;
         try
         {
             snapshot = await _workspace.GetCurrentSnapshotAsync(ct);
         }
-        catch (Exception) when (string.IsNullOrWhiteSpace(request.File) && !ct.IsCancellationRequested)
+        catch (Exception ex) when (string.IsNullOrWhiteSpace(request.File) && !ct.IsCancellationRequested)
         {
+            workspaceException = ex;
             // Allow standalone decompilation of external BCL / runtime assemblies even when the workspace is unavailable
         }
 
@@ -169,12 +172,18 @@ public sealed class DecompileMemberHandler
 
         if (decompiled == null)
         {
+            if (workspaceException != null &&
+                workspaceException is not NavException { Code: "SOLUTION_REQUIRED" })
+            {
+                ExceptionDispatchInfo.Capture(workspaceException).Throw();
+            }
+
             var restoreInfo = snapshot?.RestoreInfo ?? _workspace.GetRestoreInfo();
-            var nugetPath = _packageResolver?.GetGlobalPackagesDirectory(request.WorkingDirectory);
+            var nugetPath = WorkspaceDiagnosticHelper.ResolveNuGetPackagesPath(_packageResolver, request.WorkingDirectory, snapshot?.SolutionPath);
 
             if (restoreInfo is { IsRestored: false } || restoreRequiredEx != null)
             {
-                var targetDesc = request.Type ?? request.Symbol ?? request.Assembly ?? "The requested symbol";
+                var targetDesc = FormatTargetDescription(request);
                 var details = WorkspaceDiagnosticHelper.BuildUnrestoredFailureDetails(
                     $"'{targetDesc}'",
                     restoreInfo,
@@ -186,7 +195,7 @@ public sealed class DecompileMemberHandler
                     : $"Failed to resolve or decompile '{targetDesc}'. {details}".Trim();
 
                 throw new NavException(
-                    "DECOMPILATION_FAILED",
+                    restoreRequiredEx?.Code ?? "DECOMPILATION_FAILED",
                     message,
                     hint: WorkspaceDiagnosticHelper.BuildUnrestoredHint(request.Assembly),
                     workspaceRestored: false,
@@ -205,5 +214,17 @@ public sealed class DecompileMemberHandler
             IsReferenceAssemblyOnly: decompiled.IsReferenceAssemblyOnly,
             SnapshotVersion: snapshot?.SnapshotVersion,
             Stale: snapshot?.IsStale == true ? true : null);
+    }
+
+    private static string FormatTargetDescription(DecompileRequest request)
+    {
+        if (!string.IsNullOrWhiteSpace(request.Type))
+        {
+            return !string.IsNullOrWhiteSpace(request.Member)
+                ? $"{request.Type}.{request.Member}"
+                : request.Type;
+        }
+
+        return request.Symbol ?? request.Assembly ?? "(unknown)";
     }
 }

@@ -53,7 +53,7 @@ public static class DefinitionCommand
 
             if (string.IsNullOrWhiteSpace(symbol) && string.IsNullOrWhiteSpace(file))
             {
-                await Console.Error.WriteLineAsync($"{theme.Error("Error:")} Either --symbol or --file (with optional --line and --column) must be specified.");
+                await OutputFormatter.WriteLocalErrorAsync("INVALID_REQUEST", "Either --symbol or --file (with optional --line and --column) must be specified.", format, theme);
                 return 1;
             }
 
@@ -85,7 +85,7 @@ public static class DefinitionCommand
             }
             catch (Exception ex)
             {
-                await Console.Error.WriteLineAsync($"{theme.Error("Error:")} {ex.Message}");
+                await OutputFormatter.WriteExceptionErrorAsync(ex, format, theme);
                 return 1;
             }
         });

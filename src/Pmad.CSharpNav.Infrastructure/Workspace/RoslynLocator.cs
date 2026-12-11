@@ -10,7 +10,8 @@ namespace Pmad.CSharpNav.Infrastructure.Workspace;
 /// </summary>
 public static class RoslynLocator
 {
-    private static int _registered;
+    private static readonly object s_registerLock = new();
+    private static bool _registered;
     private static string? _resolvedSdkPath;
 
     [ModuleInitializer]
@@ -23,9 +24,20 @@ public static class RoslynLocator
     [MethodImpl(MethodImplOptions.NoInlining)]
     public static void EnsureRegistered()
     {
-        if (Interlocked.Exchange(ref _registered, 1) == 0)
+        if (Volatile.Read(ref _registered))
         {
+            return;
+        }
+
+        lock (s_registerLock)
+        {
+            if (_registered)
+            {
+                return;
+            }
+
             RegisterCore();
+            Volatile.Write(ref _registered, true);
         }
     }
 
@@ -39,9 +51,10 @@ public static class RoslynLocator
                 var instances = MSBuildLocator.QueryVisualStudioInstances().ToArray();
                 if (instances.Length > 0)
                 {
-                    // Prefer matching the running .NET runtime major version (e.g. 10), then highest
-                    var target = instances.FirstOrDefault(i => i.Version.Major == Environment.Version.Major)
-                                 ?? instances.OrderByDescending(i => i.Version).First();
+                    // Prefer highest matching the running .NET runtime major version (e.g. 10), then highest overall
+                    var ordered = instances.OrderByDescending(i => i.Version).ToArray();
+                    var target = ordered.FirstOrDefault(i => i.Version.Major == Environment.Version.Major)
+                                 ?? ordered[0];
                     MSBuildLocator.RegisterInstance(target);
                     _resolvedSdkPath = target.MSBuildPath;
                 }
@@ -81,8 +94,7 @@ public static class RoslynLocator
             {
                 if (assemblyName.Name != null &&
                     (assemblyName.Name.StartsWith("Microsoft.Build", StringComparison.OrdinalIgnoreCase) ||
-                     assemblyName.Name.StartsWith("Microsoft.CodeAnalysis.Workspaces.MSBuild", StringComparison.OrdinalIgnoreCase) ||
-                     assemblyName.Name.Equals("NuGet.Frameworks", StringComparison.OrdinalIgnoreCase)))
+                     assemblyName.Name.StartsWith("Microsoft.CodeAnalysis.Workspaces.MSBuild", StringComparison.OrdinalIgnoreCase)))
                 {
                     var candidate = Path.Combine(sdkDir, assemblyName.Name + ".dll");
                     if (File.Exists(candidate))

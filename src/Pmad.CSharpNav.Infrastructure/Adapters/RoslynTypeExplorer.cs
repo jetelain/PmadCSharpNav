@@ -21,17 +21,25 @@ public sealed class RoslynTypeExplorer : ITypeExplorer
         ExploreOptions options,
         CancellationToken ct = default)
     {
-        typeName = typeName.Trim().TrimEnd('?');
-        if (typeName.Length > 2 && typeName[1] == ':' && char.IsLetter(typeName[0]))
-        {
-            typeName = typeName[2..].Trim().TrimEnd('?');
-        }
+        typeName = NormalizeInputTypeName(typeName);
 
         var cleanAssemblyFilter = NormalizeAssemblyFilter(options.Assembly);
         var roslynSnapshot = (RoslynWorkspaceSnapshot)snapshot;
         INamedTypeSymbol? foundType = null;
 
-        foreach (var project in roslynSnapshot.Solution.Projects)
+        var sourceProjects = roslynSnapshot.Solution.Projects.ToList();
+        if (!string.IsNullOrWhiteSpace(options.Framework))
+        {
+            var filteredSource = sourceProjects.Where(p =>
+                p.Name.Contains(options.Framework, StringComparison.OrdinalIgnoreCase) ||
+                (p.OutputFilePath != null && p.OutputFilePath.Contains(options.Framework, StringComparison.OrdinalIgnoreCase))).ToList();
+            if (filteredSource.Count > 0)
+            {
+                sourceProjects = filteredSource;
+            }
+        }
+
+        foreach (var project in sourceProjects)
         {
             if (cleanAssemblyFilter != null &&
                 !string.Equals(project.AssemblyName, cleanAssemblyFilter, StringComparison.OrdinalIgnoreCase))
@@ -95,7 +103,7 @@ public sealed class RoslynTypeExplorer : ITypeExplorer
                 var compilation = await roslynSnapshot.GetCompilationAsync(project.Id, ct);
                 if (compilation == null) continue;
 
-                foundType = FindExternalType(compilation, typeName, cleanAssemblyFilter);
+                foundType = FindExternalType(compilation, typeName, cleanAssemblyFilter, ct);
                 if (foundType != null) break;
             }
         }
@@ -120,7 +128,7 @@ public sealed class RoslynTypeExplorer : ITypeExplorer
         }
 
         var cleanAssemblyFilter = NormalizeAssemblyFilter(options.Assembly);
-        var context = AdHocPackageCompilationFactory.Create(package);
+        var context = AdHocPackageCompilationFactory.Create(package, ct);
         var cleanTypeName = NormalizeTypeNameForMetadata(normalizedInput);
 
         var primaryAssemblies = context.PrimaryReferences
@@ -135,8 +143,8 @@ public sealed class RoslynTypeExplorer : ITypeExplorer
             .Where(a => cleanAssemblyFilter == null || string.Equals(a.Name, cleanAssemblyFilter, StringComparison.OrdinalIgnoreCase))
             .ToList();
 
-        var foundType = FindTypeInAssemblies(primaryAssemblies, normalizedInput, cleanTypeName)
-            ?? FindTypeInAssemblies(depAssemblies, normalizedInput, cleanTypeName);
+        var foundType = FindTypeInAssemblies(primaryAssemblies, normalizedInput, cleanTypeName, ct)
+            ?? FindTypeInAssemblies(depAssemblies, normalizedInput, cleanTypeName, ct);
 
         return Task.FromResult(foundType != null ? BuildExplorationResult(foundType, options) : null);
     }
@@ -156,7 +164,7 @@ public sealed class RoslynTypeExplorer : ITypeExplorer
 
         var cleanAssemblyFilter = NormalizeAssemblyFilter(options.Assembly);
         var compilation = AdHocPackageCompilationFactory.CreateRuntimeOnly();
-        var foundType = FindExternalType(compilation, normalizedInput, cleanAssemblyFilter);
+        var foundType = FindExternalType(compilation, normalizedInput, cleanAssemblyFilter, ct);
         return Task.FromResult(foundType != null ? BuildExplorationResult(foundType, options) : null);
     }
 
@@ -185,15 +193,22 @@ public sealed class RoslynTypeExplorer : ITypeExplorer
     private static INamedTypeSymbol? FindTypeInAssemblies(
         IReadOnlyList<IAssemblySymbol> assemblies,
         string typeName,
-        string cleanTypeName)
+        string cleanTypeName,
+        CancellationToken ct = default)
     {
+        INamedTypeSymbol? nonPublicDirectFallback = null;
         foreach (var asm in assemblies)
         {
+            ct.ThrowIfCancellationRequested();
             var direct = ResolveDirectOrForwarded(asm, cleanTypeName)
                 ?? ResolveDirectOrForwarded(asm, typeName);
             if (direct != null)
             {
-                return direct;
+                if (direct.DeclaredAccessibility == Microsoft.CodeAnalysis.Accessibility.Public)
+                {
+                    return direct;
+                }
+                nonPublicDirectFallback ??= direct;
             }
         }
 
@@ -207,13 +222,21 @@ public sealed class RoslynTypeExplorer : ITypeExplorer
         var hasNamespaceOrQualifier = cleanTypeName.Contains('.', StringComparison.Ordinal) ||
                                       cleanTypeName.Contains('+', StringComparison.Ordinal);
 
-        INamedTypeSymbol? bestFallback = null;
-        int bestScore = -1;
+        INamedTypeSymbol? bestFallback = nonPublicDirectFallback;
+        int bestScore = nonPublicDirectFallback != null ? 1000 : -1;
 
         foreach (var asm in assemblies)
         {
-            foreach (var type in EnumerateAllTypes(asm.GlobalNamespace))
+            ct.ThrowIfCancellationRequested();
+            foreach (var type in EnumerateAllTypes(asm.GlobalNamespace, ct))
             {
+                // Cheap pre-filter before expensive ToDisplayString / GetFullMetadataName allocations
+                if (!string.Equals(type.Name, simpleBase, StringComparison.OrdinalIgnoreCase) &&
+                    !string.Equals(type.MetadataName, simpleClean, StringComparison.OrdinalIgnoreCase))
+                {
+                    continue;
+                }
+
                 var fullDisplay = type.ToDisplayString();
                 var origDisplay = type.OriginalDefinition.ToDisplayString();
                 var metadataFull = GetFullMetadataName(type);
@@ -295,10 +318,12 @@ public sealed class RoslynTypeExplorer : ITypeExplorer
             return direct;
         }
 
-        if (!metadataName.Contains('+', StringComparison.Ordinal) && metadataName.Contains('.', StringComparison.Ordinal))
+        var plusIdx = metadataName.IndexOf('+', StringComparison.Ordinal);
+        var limit = plusIdx >= 0 ? plusIdx : metadataName.Length;
+        if (limit > 0 && metadataName[..limit].Contains('.', StringComparison.Ordinal))
         {
             var chars = metadataName.ToCharArray();
-            for (int i = chars.Length - 1; i >= 0; i--)
+            for (int i = limit - 1; i >= 0; i--)
             {
                 if (chars[i] == '.')
                 {
@@ -316,13 +341,14 @@ public sealed class RoslynTypeExplorer : ITypeExplorer
         return null;
     }
 
-    private static IEnumerable<INamedTypeSymbol> EnumerateAllTypes(INamespaceSymbol rootNamespace)
+    private static IEnumerable<INamedTypeSymbol> EnumerateAllTypes(INamespaceSymbol rootNamespace, CancellationToken ct = default)
     {
         var nsStack = new Stack<INamespaceSymbol>();
         nsStack.Push(rootNamespace);
 
         while (nsStack.Count > 0)
         {
+            ct.ThrowIfCancellationRequested();
             var ns = nsStack.Pop();
             foreach (var childNs in ns.GetNamespaceMembers())
             {
@@ -678,13 +704,14 @@ public sealed class RoslynTypeExplorer : ITypeExplorer
             Members: members);
     }
 
-    private static INamedTypeSymbol? FindExternalType(Compilation compilation, string typeName, string? assemblyFilter = null)
+    private static INamedTypeSymbol? FindExternalType(Compilation compilation, string typeName, string? assemblyFilter = null, CancellationToken ct = default)
     {
         var cleanTypeName = NormalizeTypeNameForMetadata(typeName);
         var assemblies = new List<IAssemblySymbol>();
 
         foreach (var reference in compilation.References)
         {
+            ct.ThrowIfCancellationRequested();
             if (compilation.GetAssemblyOrModuleSymbol(reference) is not IAssemblySymbol asm) continue;
 
             if (assemblyFilter != null &&
@@ -696,7 +723,7 @@ public sealed class RoslynTypeExplorer : ITypeExplorer
             assemblies.Add(asm);
         }
 
-        return FindTypeInAssemblies(assemblies, typeName, cleanTypeName);
+        return FindTypeInAssemblies(assemblies, typeName, cleanTypeName, ct);
     }
 
     public static string NormalizeTypeNameForMetadata(string typeName)

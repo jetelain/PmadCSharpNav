@@ -5,6 +5,7 @@ using Pmad.CSharpNav.Cli.Commands;
 
 namespace Pmad.CSharpNav.IntegrationTests;
 
+[Collection("EnvironmentSensitive")]
 public sealed class CliCommandVerbTests
 {
     private static RootCommand CreateTestRoot()
@@ -235,5 +236,46 @@ public sealed class CliCommandVerbTests
         {
             Environment.SetEnvironmentVariable("HTTPS_PROXY", prevProxy);
         }
+    }
+
+    [Fact]
+    public void PackageCommand_CleanPackagesCache_PreservesLockFiles_AndRemovesTrashDirs()
+    {
+        var tempCache = Path.Combine(Path.GetTempPath(), "csnav_clean_lock_test_" + Guid.NewGuid().ToString("N"));
+        try
+        {
+            Directory.CreateDirectory(tempCache);
+            var lockFile = Path.Combine(tempCache, "polly.8.4.2.lock");
+            File.WriteAllText(lockFile, string.Empty);
+
+            var trashDir = Path.Combine(tempCache, "polly.8.4.2.trash.1234");
+            Directory.CreateDirectory(trashDir);
+            File.WriteAllBytes(Path.Combine(trashDir, "stale.dll"), [1, 2, 3, 4, 5]);
+
+            var result = PackageCommand.CleanPackagesCache(tempCache);
+            result.SkippedFiles.Should().Be(0);
+            result.ReclaimedBytes.Should().Be(5);
+            File.Exists(lockFile).Should().BeTrue();
+            Directory.Exists(trashDir).Should().BeFalse();
+        }
+        finally
+        {
+            if (Directory.Exists(tempCache))
+            {
+                Directory.Delete(tempCache, recursive: true);
+            }
+        }
+    }
+
+    [Fact]
+    public void NavDaemonClient_ThrowResponseError_DoesNotTreatProblemDetailsAsBlankNavClientException()
+    {
+        var problemDetailsJson = """{"type":"https://tools.ietf.org/html/rfc9110","title":"Bad Request","status":400}""";
+        var act = () => NavDaemonClient.ThrowResponseError(System.Net.HttpStatusCode.BadRequest, problemDetailsJson);
+        act.Should().Throw<HttpRequestException>().WithMessage("*400*");
+
+        var errorJson = Pmad.CSharpNav.Contracts.NavJsonSerializer.Serialize(new Pmad.CSharpNav.Contracts.ErrorResponse("INVALID_REQUEST", "Bad arg", "INVALID_REQUEST"));
+        var navAct = () => NavDaemonClient.ThrowResponseError(System.Net.HttpStatusCode.BadRequest, errorJson);
+        navAct.Should().Throw<NavClientException>().Which.Code.Should().Be("INVALID_REQUEST");
     }
 }

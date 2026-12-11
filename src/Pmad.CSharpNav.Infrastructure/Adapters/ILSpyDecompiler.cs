@@ -27,7 +27,7 @@ public sealed class ILSpyDecompiler : IAssemblyDecompiler
         DecompileCriteria criteria,
         CancellationToken ct = default)
     {
-        var roslynSnapshot = snapshot as RoslynWorkspaceSnapshot;
+        var roslynSnapshot = criteria.Package == null ? snapshot as RoslynWorkspaceSnapshot : null;
         var preferredProject = roslynSnapshot?.GetPreferredProject(targetFramework: criteria.Framework);
         var compilation = preferredProject != null
             ? await roslynSnapshot!.GetCompilationAsync(preferredProject.Id, ct)
@@ -56,7 +56,7 @@ public sealed class ILSpyDecompiler : IAssemblyDecompiler
                     if (resolvedDocSym != null)
                     {
                         var containingType = (resolvedDocSym as INamedTypeSymbol) ?? resolvedDocSym.ContainingType;
-                        if (containingType != null)
+                        if (containingType != null && string.IsNullOrWhiteSpace(targetTypeName))
                         {
                             targetTypeName = containingType.OriginalDefinition.ToDisplayString();
                         }
@@ -70,7 +70,7 @@ public sealed class ILSpyDecompiler : IAssemblyDecompiler
                 fullSym = fullSym[2..];
             }
 
-            if (string.IsNullOrWhiteSpace(targetTypeName))
+            if (string.IsNullOrWhiteSpace(targetTypeName) || string.IsNullOrWhiteSpace(targetMemberName))
             {
                 var hadParens = false;
                 var parenSuffix = string.Empty;
@@ -84,17 +84,30 @@ public sealed class ILSpyDecompiler : IAssemblyDecompiler
 
                 if (docPrefix == 'T')
                 {
-                    targetTypeName = fullSym;
+                    if (string.IsNullOrWhiteSpace(targetTypeName))
+                    {
+                        targetTypeName = fullSym;
+                    }
                 }
                 else
                 {
                     var (splitType, splitMember) = SplitTypeAndMember(fullSym);
                     if (docPrefix != null || hadParens || splitMember is ".ctor" or ".cctor")
                     {
-                        targetTypeName = splitType;
+                        if (string.IsNullOrWhiteSpace(targetTypeName))
+                        {
+                            targetTypeName = splitType;
+                        }
                         if (string.IsNullOrWhiteSpace(targetMemberName))
                         {
                             targetMemberName = splitMember + parenSuffix;
+                        }
+                    }
+                    else if (!string.IsNullOrWhiteSpace(targetTypeName))
+                    {
+                        if (string.IsNullOrWhiteSpace(targetMemberName))
+                        {
+                            targetMemberName = splitMember ?? fullSym;
                         }
                     }
                     else if (!string.IsNullOrWhiteSpace(targetMemberName) || splitMember == null)
@@ -122,7 +135,8 @@ public sealed class ILSpyDecompiler : IAssemblyDecompiler
                 targetMemberName,
                 targetDocId,
                 fallbackTypeFromSymbol,
-                fallbackMemberFromSymbol);
+                fallbackMemberFromSymbol,
+                ct);
         }
         // If queried by source code position: file, line, [column]
         if (!string.IsNullOrWhiteSpace(criteria.File) && criteria.Line.HasValue)
@@ -264,12 +278,12 @@ public sealed class ILSpyDecompiler : IAssemblyDecompiler
             return null;
         }
 
-        var result = DecompileInternal(finalAssemblyPath, targetTypeName, targetMemberName, isRefAssemblyOnly, targetDocId: targetDocId);
+        var result = DecompileInternal(finalAssemblyPath, targetTypeName, targetMemberName, isRefAssemblyOnly, targetDocId: targetDocId, ct: ct);
         if (result == null && fallbackTypeFromSymbol != null)
         {
             var fallbackPath = await TryResolveAssemblyPathAsync(roslynSnapshot, preferredProject, compilation, fallbackTypeFromSymbol, criteria.Assembly, ct) ?? assemblyPath;
             var (finalFallbackPath, fallbackRefOnly) = MapToImplementationAssembly(fallbackPath);
-            result = DecompileInternal(finalFallbackPath, fallbackTypeFromSymbol, fallbackMemberFromSymbol, fallbackRefOnly, targetDocId: targetDocId);
+            result = DecompileInternal(finalFallbackPath, fallbackTypeFromSymbol, fallbackMemberFromSymbol, fallbackRefOnly, targetDocId: targetDocId, ct: ct);
         }
 
         return result;
@@ -282,7 +296,8 @@ public sealed class ILSpyDecompiler : IAssemblyDecompiler
         string? targetMemberName,
         string? targetDocId,
         string? fallbackTypeFromSymbol,
-        string? fallbackMemberFromSymbol)
+        string? fallbackMemberFromSymbol,
+        CancellationToken ct)
     {
         if (string.IsNullOrWhiteSpace(targetTypeName))
         {
@@ -291,22 +306,21 @@ public sealed class ILSpyDecompiler : IAssemblyDecompiler
                 "Either --type or --symbol must be specified when decompiling a NuGet package.");
         }
 
-        var candidatePaths = package.AllAssemblyPaths
+        var allExistingPaths = package.AllAssemblyPaths
             .Where(File.Exists)
             .Distinct(StringComparer.OrdinalIgnoreCase)
             .ToList();
 
+        var candidatePaths = allExistingPaths;
         if (!string.IsNullOrWhiteSpace(assemblyFilter))
         {
             var cleanFilter = assemblyFilter.EndsWith(".dll", StringComparison.OrdinalIgnoreCase)
                 ? assemblyFilter[..^4]
                 : assemblyFilter;
 
-            var filtered = candidatePaths
+            candidatePaths = allExistingPaths
                 .Where(p => string.Equals(Path.GetFileNameWithoutExtension(p), cleanFilter, StringComparison.OrdinalIgnoreCase))
                 .ToList();
-
-            candidatePaths = filtered;
         }
 
         if (candidatePaths.Count == 0)
@@ -322,10 +336,11 @@ public sealed class ILSpyDecompiler : IAssemblyDecompiler
             .ToList();
 
         var nuGetPackagesRoot = package.NuGetPackagesPath ?? NuGetPackageResolver.GetDefaultGlobalPackagesFolder();
-        var allowedForwardPaths = candidatePaths;
+        var allowedForwardPaths = allExistingPaths;
 
         foreach (var candPath in candidatePaths)
         {
+            ct.ThrowIfCancellationRequested();
             try
             {
                 var (mappedPath, candRefOnly) = MapToImplementationAssembly(candPath);
@@ -341,7 +356,8 @@ public sealed class ILSpyDecompiler : IAssemblyDecompiler
                     targetFramework: package.TargetFramework,
                     targetDocId: targetDocId,
                     restrictToPackage: true,
-                    allowedForwardPaths: allowedForwardPaths);
+                    allowedForwardPaths: allowedForwardPaths,
+                    ct: ct);
 
                 if (result != null)
                 {
@@ -358,6 +374,7 @@ public sealed class ILSpyDecompiler : IAssemblyDecompiler
         {
             foreach (var candPath in candidatePaths)
             {
+                ct.ThrowIfCancellationRequested();
                 try
                 {
                     var (mappedPath, candRefOnly) = MapToImplementationAssembly(candPath);
@@ -373,7 +390,8 @@ public sealed class ILSpyDecompiler : IAssemblyDecompiler
                         targetFramework: package.TargetFramework,
                         targetDocId: targetDocId,
                         restrictToPackage: true,
-                        allowedForwardPaths: allowedForwardPaths);
+                        allowedForwardPaths: allowedForwardPaths,
+                        ct: ct);
 
                     if (result != null)
                     {
@@ -403,8 +421,10 @@ public sealed class ILSpyDecompiler : IAssemblyDecompiler
         string? targetFramework = null,
         string? targetDocId = null,
         bool restrictToPackage = false,
-        IReadOnlyList<string>? allowedForwardPaths = null)
+        IReadOnlyList<string>? allowedForwardPaths = null,
+        CancellationToken ct = default)
     {
+        ct.ThrowIfCancellationRequested();
         visitedAssemblies ??= new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         if (!visitedAssemblies.Add(assemblyPath))
         {
@@ -497,7 +517,7 @@ public sealed class ILSpyDecompiler : IAssemblyDecompiler
                     mappedForwarded,
                     typeName,
                     memberName,
-                    forwardedRefOnly,
+                    isRefAssemblyOnly || forwardedRefOnly,
                     extraSearchDirectories,
                     packageAssemblyPaths,
                     inMemory,
@@ -506,7 +526,8 @@ public sealed class ILSpyDecompiler : IAssemblyDecompiler
                     targetFramework,
                     targetDocId,
                     restrictToPackage,
-                    allowedForwardPaths);
+                    allowedForwardPaths,
+                    ct);
             }
 
             string decompiledSource;
@@ -526,15 +547,26 @@ public sealed class ILSpyDecompiler : IAssemblyDecompiler
                 {
                     decompiledSource = decompiler.DecompileAsString(member.MetadataToken).Trim();
                 }
-                catch
+                catch (Exception ex)
                 {
-                    return null;
+                    throw new Pmad.CSharpNav.Application.Exceptions.NavException(
+                        "DECOMPILATION_FAILED",
+                        $"Failed to decompile member '{typeDefinition.FullName}.{member.Name}': {ex.Message}");
                 }
             }
             else
             {
                 // Decompile entire type using resolved FullTypeName so unqualified inputs succeed
-                decompiledSource = decompiler.DecompileTypeAsString(typeDefinition.FullTypeName).Trim();
+                try
+                {
+                    decompiledSource = decompiler.DecompileTypeAsString(typeDefinition.FullTypeName).Trim();
+                }
+                catch (Exception ex)
+                {
+                    throw new Pmad.CSharpNav.Application.Exceptions.NavException(
+                        "DECOMPILATION_FAILED",
+                        $"Failed to decompile type '{typeDefinition.FullName}': {ex.Message}");
+                }
             }
 
             var asmName = Path.GetFileNameWithoutExtension(assemblyPath);
@@ -553,9 +585,12 @@ public sealed class ILSpyDecompiler : IAssemblyDecompiler
             {
                 disposableResources.Dispose();
             }
-            else
+            else if (decompiler != null)
             {
-                (decompiler?.TypeSystem.MainModule.MetadataFile as IDisposable)?.Dispose();
+                foreach (var module in decompiler.TypeSystem.Modules)
+                {
+                    (module.MetadataFile as IDisposable)?.Dispose();
+                }
             }
         }
     }
@@ -578,48 +613,85 @@ public sealed class ILSpyDecompiler : IAssemblyDecompiler
 
     private static ITypeDefinition? FindTypeDefinition(IDecompilerTypeSystem typeSystem, string rawTypeName, string cleanTypeName)
     {
+        var mainModule = typeSystem.MainModule;
+        var exportedSet = ReadExportedTypeNames(mainModule.MetadataFile as PEFile);
+
         foreach (var candidate in EnumerateMetadataNameVariants(cleanTypeName))
         {
-            var found = typeSystem.MainModule.Compilation.FindType(new FullTypeName(candidate)).GetDefinition();
+            var found = mainModule.Compilation.FindType(new FullTypeName(candidate)).GetDefinition();
             if (found != null)
             {
-                return found;
+                if (found.ParentModule == mainModule ||
+                    exportedSet.Contains(found.FullTypeName.ReflectionName) ||
+                    exportedSet.Contains(candidate))
+                {
+                    return found;
+                }
+
+                var topLevel = found;
+                while (topLevel.DeclaringTypeDefinition != null)
+                {
+                    topLevel = topLevel.DeclaringTypeDefinition;
+                }
+                if (exportedSet.Contains(topLevel.FullTypeName.ReflectionName))
+                {
+                    return found;
+                }
             }
         }
 
         var cleanDotForm = cleanTypeName.Replace('+', '.');
         var hasQualifier = cleanDotForm.Contains('.', StringComparison.Ordinal);
 
-        ITypeDefinition? suffixOrSimpleMatch = null;
-        foreach (var t in typeSystem.MainModule.TypeDefinitions)
+        ITypeDefinition? bestMatch = null;
+        int bestScore = -1;
+
+        foreach (var t in mainModule.TypeDefinitions)
         {
             var reflectionDot = t.FullTypeName.ReflectionName.Replace('+', '.');
+            var accessBonus = t.Accessibility == ICSharpCode.Decompiler.TypeSystem.Accessibility.Public ? 100 : 0;
+
             if (string.Equals(t.FullName, cleanDotForm, StringComparison.OrdinalIgnoreCase) ||
                 string.Equals(t.FullTypeName.ReflectionName, cleanTypeName, StringComparison.OrdinalIgnoreCase) ||
                 string.Equals(reflectionDot, cleanDotForm, StringComparison.OrdinalIgnoreCase))
             {
-                return t;
-            }
-
-            if (suffixOrSimpleMatch != null)
-            {
+                if (t.Accessibility == ICSharpCode.Decompiler.TypeSystem.Accessibility.Public)
+                {
+                    return t;
+                }
+                if (1000 > bestScore)
+                {
+                    bestScore = 1000;
+                    bestMatch = t;
+                }
                 continue;
             }
 
-            var metaSimple = t.TypeParameterCount > 0 ? $"{t.Name}`{t.TypeParameterCount}" : t.Name;
+            var ownArity = t.TypeParameterCount - (t.DeclaringTypeDefinition?.TypeParameterCount ?? 0);
+            var metaSimple = ownArity > 0 ? $"{t.Name}`{ownArity}" : t.Name;
             if (!hasQualifier)
             {
                 if (cleanTypeName.Contains('`', StringComparison.Ordinal))
                 {
                     if (string.Equals(metaSimple, cleanTypeName, StringComparison.OrdinalIgnoreCase))
                     {
-                        suffixOrSimpleMatch = t;
+                        var score = 50 + accessBonus;
+                        if (score > bestScore)
+                        {
+                            bestScore = score;
+                            bestMatch = t;
+                        }
                     }
                 }
                 else if (string.Equals(t.Name, cleanTypeName, StringComparison.OrdinalIgnoreCase) ||
                          string.Equals(t.Name, rawTypeName, StringComparison.OrdinalIgnoreCase))
                 {
-                    suffixOrSimpleMatch = t;
+                    var score = 20 + accessBonus + (ownArity == 0 ? 10 : 0);
+                    if (score > bestScore)
+                    {
+                        bestScore = score;
+                        bestMatch = t;
+                    }
                 }
             }
             else
@@ -627,23 +699,63 @@ public sealed class ILSpyDecompiler : IAssemblyDecompiler
                 if (reflectionDot.EndsWith("." + cleanDotForm, StringComparison.OrdinalIgnoreCase) ||
                     t.FullName.EndsWith("." + cleanDotForm, StringComparison.OrdinalIgnoreCase))
                 {
-                    suffixOrSimpleMatch = t;
+                    var score = 30 + accessBonus + (ownArity == 0 ? 5 : 0);
+                    if (score > bestScore)
+                    {
+                        bestScore = score;
+                        bestMatch = t;
+                    }
                 }
             }
         }
 
-        return suffixOrSimpleMatch;
+        return bestMatch;
+    }
+
+    private static HashSet<string> ReadExportedTypeNames(PEFile? peFile)
+    {
+        var names = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        if (peFile == null)
+        {
+            return names;
+        }
+
+        try
+        {
+            var reader = peFile.Metadata;
+            foreach (var handle in reader.ExportedTypes)
+            {
+                var exported = reader.GetExportedType(handle);
+                var name = reader.GetString(exported.Name);
+                var ns = reader.GetString(exported.Namespace);
+                if (!exported.Implementation.IsNil && exported.Implementation.Kind == HandleKind.ExportedType)
+                {
+                    continue;
+                }
+
+                var fullName = string.IsNullOrEmpty(ns) ? name : $"{ns}.{name}";
+                names.Add(fullName);
+            }
+        }
+        catch
+        {
+            // Ignore malformed metadata
+        }
+
+        return names;
     }
 
     private static IEnumerable<string> EnumerateMetadataNameVariants(string cleanTypeName)
     {
         yield return cleanTypeName;
 
-        // Allow Outer.Nested syntax to resolve as Outer+Nested
-        if (!cleanTypeName.Contains('+', StringComparison.Ordinal) && cleanTypeName.Contains('.', StringComparison.Ordinal))
+        // Allow Outer.Nested syntax to resolve as Outer+Nested (preserving any existing '+' segments)
+        var plusIdx = cleanTypeName.IndexOf('+', StringComparison.Ordinal);
+        var limit = plusIdx >= 0 ? plusIdx : cleanTypeName.Length;
+        if (limit > 0 && cleanTypeName[..limit].Contains('.', StringComparison.Ordinal))
         {
             var chars = cleanTypeName.ToCharArray();
-            for (int i = chars.Length - 1; i >= 0; i--)
+            for (int i = limit - 1; i >= 0; i--)
             {
                 if (chars[i] == '.')
                 {
@@ -678,23 +790,36 @@ public sealed class ILSpyDecompiler : IAssemblyDecompiler
         var trimmed = memberQuery.Trim();
         List<string>? paramTypes = null;
         int? paramCount = null;
-        var parenIdx = trimmed.IndexOf('(');
-        if (parenIdx >= 0)
+        if (trimmed.StartsWith("this[", StringComparison.OrdinalIgnoreCase) && trimmed.EndsWith(']'))
         {
-            var closeParen = trimmed.LastIndexOf(')');
-            var inside = closeParen > parenIdx
-                ? trimmed[(parenIdx + 1)..closeParen].Trim()
-                : trimmed[(parenIdx + 1)..].Trim();
-            trimmed = trimmed[..parenIdx].Trim();
-            if (string.IsNullOrEmpty(inside))
-            {
-                paramCount = 0;
-                paramTypes = [];
-            }
-            else
+            var inside = trimmed[5..^1].Trim();
+            trimmed = "this[]";
+            if (!string.IsNullOrEmpty(inside))
             {
                 paramTypes = SplitGenericOrParamList(inside);
                 paramCount = paramTypes.Count;
+            }
+        }
+        else
+        {
+            var parenIdx = trimmed.IndexOf('(');
+            if (parenIdx >= 0)
+            {
+                var closeParen = trimmed.LastIndexOf(')');
+                var inside = closeParen > parenIdx
+                    ? trimmed[(parenIdx + 1)..closeParen].Trim()
+                    : trimmed[(parenIdx + 1)..].Trim();
+                trimmed = trimmed[..parenIdx].Trim();
+                if (string.IsNullOrEmpty(inside))
+                {
+                    paramCount = 0;
+                    paramTypes = [];
+                }
+                else
+                {
+                    paramTypes = SplitGenericOrParamList(inside);
+                    paramCount = paramTypes.Count;
+                }
             }
         }
 
@@ -823,7 +948,98 @@ public sealed class ILSpyDecompiler : IAssemblyDecompiler
 
     private static bool ParameterTypeMatches(IType actualType, string requested)
     {
-        var req = requested.Trim().TrimEnd('@', '&');
+        var req = requested.Trim();
+        var reqIsByRef = false;
+        if (req.EndsWith('@') || req.EndsWith('&'))
+        {
+            reqIsByRef = true;
+            req = req.TrimEnd('@', '&').Trim();
+        }
+        else
+        {
+            foreach (var modifier in new[] { "ref ", "out ", "in ", "params " })
+            {
+                if (req.StartsWith(modifier, StringComparison.OrdinalIgnoreCase))
+                {
+                    if (!modifier.Equals("params ", StringComparison.OrdinalIgnoreCase))
+                    {
+                        reqIsByRef = true;
+                    }
+                    req = req[modifier.Length..].Trim();
+                    break;
+                }
+            }
+        }
+
+        if (actualType is ByReferenceType byRef)
+        {
+            if (reqIsByRef)
+            {
+                return ParameterTypeMatches(byRef.ElementType, req);
+            }
+            // Also allow matching without explicit ref/out modifier in simple signatures
+            return ParameterTypeMatches(byRef.ElementType, req);
+        }
+
+        if (reqIsByRef)
+        {
+            return false;
+        }
+
+        req = req.TrimEnd('?').Trim();
+
+        if (actualType is ArrayType arrType)
+        {
+            if (!req.EndsWith(']'))
+            {
+                return false;
+            }
+            var openBracket = req.LastIndexOf('[');
+            if (openBracket <= 0)
+            {
+                return false;
+            }
+            var bracketContent = req[(openBracket + 1)..^1];
+            var dims = 1 + bracketContent.Count(c => c == ',');
+            if (arrType.Dimensions != dims)
+            {
+                return false;
+            }
+            return ParameterTypeMatches(arrType.ElementType, req[..openBracket]);
+        }
+
+        if (actualType is ParameterizedType paramType)
+        {
+            var argStart = req.IndexOfAny(['<', '{']);
+            var argEnd = req.LastIndexOfAny(['>', '}']);
+            if (argStart > 0 && argEnd > argStart)
+            {
+                var baseReq = req[..argStart].Trim();
+                var baseMatches = string.Equals(paramType.FullName, baseReq, StringComparison.OrdinalIgnoreCase) ||
+                                  string.Equals(paramType.Name, baseReq, StringComparison.OrdinalIgnoreCase) ||
+                                  paramType.FullName.EndsWith("." + baseReq, StringComparison.OrdinalIgnoreCase);
+                if (!baseMatches)
+                {
+                    return false;
+                }
+
+                var reqArgs = SplitGenericOrParamList(req[(argStart + 1)..argEnd]);
+                if (reqArgs.Count != paramType.TypeArguments.Count)
+                {
+                    return false;
+                }
+
+                for (int i = 0; i < reqArgs.Count; i++)
+                {
+                    if (!ParameterTypeMatches(paramType.TypeArguments[i], reqArgs[i]))
+                    {
+                        return false;
+                    }
+                }
+                return true;
+            }
+        }
+
         var aliasMap = req.ToLowerInvariant() switch
         {
             "string" => "System.String",
@@ -835,10 +1051,15 @@ public sealed class ILSpyDecompiler : IAssemblyDecompiler
             "decimal" => "System.Decimal",
             "object" => "System.Object",
             "byte" => "System.Byte",
+            "sbyte" => "System.SByte",
             "char" => "System.Char",
             "short" => "System.Int16",
+            "ushort" => "System.UInt16",
             "uint" => "System.UInt32",
             "ulong" => "System.UInt64",
+            "nint" => "System.IntPtr",
+            "nuint" => "System.UIntPtr",
+            "void" => "System.Void",
             _ => req
         };
 
@@ -856,8 +1077,8 @@ public sealed class ILSpyDecompiler : IAssemblyDecompiler
         for (int i = 0; i < text.Length; i++)
         {
             char c = text[i];
-            if (c is '<' or '(' or '[') depth++;
-            else if (c is '>' or ')' or ']' && depth > 0) depth--;
+            if (c is '<' or '(' or '[' or '{') depth++;
+            else if (c is '>' or ')' or ']' or '}' && depth > 0) depth--;
             else if (c == ',' && depth == 0)
             {
                 list.Add(text[start..i].Trim());
@@ -1049,14 +1270,21 @@ public sealed class ILSpyDecompiler : IAssemblyDecompiler
 
         public MetadataFile? ResolveModule(MetadataFile mainModule, string moduleName)
         {
-            var baseDir = Path.GetDirectoryName(mainModule.FileName);
-            if (!string.IsNullOrWhiteSpace(baseDir))
+            try
             {
-                var cand = Path.Combine(baseDir, moduleName);
-                if (File.Exists(cand))
+                var baseDir = Path.GetDirectoryName(mainModule.FileName);
+                if (!string.IsNullOrWhiteSpace(baseDir))
                 {
-                    return LoadMainModule(cand);
+                    var cand = Path.Combine(baseDir, moduleName);
+                    if (File.Exists(cand))
+                    {
+                        return LoadMainModule(cand);
+                    }
                 }
+            }
+            catch (Exception ex) when (ex is BadImageFormatException or IOException or UnauthorizedAccessException)
+            {
+                return null;
             }
 
             return null;
@@ -1096,27 +1324,71 @@ public sealed class ILSpyDecompiler : IAssemblyDecompiler
         string? assemblyName,
         CancellationToken ct)
     {
-        string? assemblyPath = null;
+        string? cleanAsmFilter = null;
+        if (!string.IsNullOrWhiteSpace(assemblyName))
+        {
+            var trimmedAsm = assemblyName.Trim();
+            cleanAsmFilter = trimmedAsm.EndsWith(".dll", StringComparison.OrdinalIgnoreCase)
+                ? trimmedAsm[..^4]
+                : trimmedAsm;
+        }
 
+        var cleanTypeName = !string.IsNullOrWhiteSpace(targetTypeName)
+            ? NormalizeTypeNameForMetadata(targetTypeName)
+            : null;
+        var runtimeDir = Path.GetDirectoryName(typeof(object).Assembly.Location);
+
+        // 1. If both --assembly and type are given, prefer the named assembly when it actually defines or forwards the type
+        if (!string.IsNullOrWhiteSpace(cleanAsmFilter) && !string.IsNullOrWhiteSpace(cleanTypeName))
+        {
+            var namedCandidates = new List<string>();
+            if (compilation != null)
+            {
+                var p = ResolveAssemblyPathByName(compilation, cleanAsmFilter);
+                if (!string.IsNullOrWhiteSpace(p)) namedCandidates.Add(p);
+            }
+            if (roslynSnapshot != null)
+            {
+                foreach (var proj in roslynSnapshot.Solution.Projects)
+                {
+                    if (preferredProject != null && proj.Id == preferredProject.Id) continue;
+                    var projCompilation = await roslynSnapshot.GetCompilationAsync(proj.Id, ct);
+                    if (projCompilation == null) continue;
+                    var p = ResolveAssemblyPathByName(projCompilation, cleanAsmFilter);
+                    if (!string.IsNullOrWhiteSpace(p)) namedCandidates.Add(p);
+                }
+            }
+            if (runtimeDir != null)
+            {
+                var rtCand = Path.Combine(runtimeDir, cleanAsmFilter + ".dll");
+                if (File.Exists(rtCand)) namedCandidates.Add(rtCand);
+            }
+
+            foreach (var cand in namedCandidates.Distinct(StringComparer.OrdinalIgnoreCase))
+            {
+                if (!File.Exists(cand)) continue;
+                var (mapped, _) = MapToImplementationAssembly(cand);
+                if (File.Exists(mapped) && AssemblyDefinesOrForwardsType(mapped, cleanTypeName))
+                {
+                    return cand;
+                }
+            }
+        }
+
+        // 2. Resolve by type symbol in preferred/other workspace compilations
         if (compilation != null && !string.IsNullOrWhiteSpace(targetTypeName))
         {
-            var cleanTypeName = NormalizeTypeNameForMetadata(targetTypeName);
-            var typeSymbol = compilation.GetTypeByMetadataName(cleanTypeName)
+            var typeSymbol = compilation.GetTypeByMetadataName(cleanTypeName!)
                 ?? compilation.GetTypeByMetadataName(targetTypeName);
 
             if (typeSymbol != null)
             {
-                assemblyPath = ResolveAssemblyPath(compilation, typeSymbol.ContainingAssembly);
+                var path = ResolveAssemblyPath(compilation, typeSymbol.ContainingAssembly);
+                if (!string.IsNullOrWhiteSpace(path)) return path;
             }
         }
 
-        if (assemblyPath == null && compilation != null && !string.IsNullOrWhiteSpace(assemblyName))
-        {
-            assemblyPath = ResolveAssemblyPathByName(compilation, assemblyName);
-        }
-
-        // Check other projects in the solution if not found in preferred project
-        if (assemblyPath == null && roslynSnapshot != null && (!string.IsNullOrWhiteSpace(targetTypeName) || !string.IsNullOrWhiteSpace(assemblyName)))
+        if (roslynSnapshot != null && !string.IsNullOrWhiteSpace(targetTypeName))
         {
             foreach (var proj in roslynSnapshot.Solution.Projects)
             {
@@ -1124,46 +1396,56 @@ public sealed class ILSpyDecompiler : IAssemblyDecompiler
                 var projCompilation = await roslynSnapshot.GetCompilationAsync(proj.Id, ct);
                 if (projCompilation == null) continue;
 
-                if (assemblyPath == null && !string.IsNullOrWhiteSpace(targetTypeName))
+                var typeSymbol = projCompilation.GetTypeByMetadataName(cleanTypeName!)
+                    ?? projCompilation.GetTypeByMetadataName(targetTypeName);
+
+                if (typeSymbol != null)
                 {
-                    var cleanTypeName = NormalizeTypeNameForMetadata(targetTypeName);
-                    var typeSymbol = projCompilation.GetTypeByMetadataName(cleanTypeName)
-                        ?? projCompilation.GetTypeByMetadataName(targetTypeName);
-
-                    if (typeSymbol != null)
-                    {
-                        assemblyPath = ResolveAssemblyPath(projCompilation, typeSymbol.ContainingAssembly);
-                    }
+                    var path = ResolveAssemblyPath(projCompilation, typeSymbol.ContainingAssembly);
+                    if (!string.IsNullOrWhiteSpace(path)) return path;
                 }
-
-                if (assemblyPath == null && !string.IsNullOrWhiteSpace(assemblyName))
-                {
-                    assemblyPath = ResolveAssemblyPathByName(projCompilation, assemblyName);
-                }
-
-                if (assemblyPath != null) break;
             }
         }
 
-        // Fallback: check shared runtime directory for BCL assemblies
-        if (assemblyPath == null)
+        // 3. Fallback to shared runtime directory by type name (handles BCL hints like Assembly: System.Private.CoreLib + Type: System.Uri)
+        if (runtimeDir != null && !string.IsNullOrWhiteSpace(cleanTypeName))
         {
-            var runtimeDir = Path.GetDirectoryName(typeof(object).Assembly.Location);
+            var runtimeMatch = ResolveRuntimeAssemblyForType(runtimeDir, cleanTypeName);
+            if (!string.IsNullOrWhiteSpace(runtimeMatch))
+            {
+                return runtimeMatch;
+            }
+        }
+
+        // 4. Finally, fall back to resolving by --assembly name alone (for unqualified type lookups or missing-on-disk checks)
+        if (!string.IsNullOrWhiteSpace(cleanAsmFilter))
+        {
+            if (compilation != null)
+            {
+                var p = ResolveAssemblyPathByName(compilation, cleanAsmFilter);
+                if (!string.IsNullOrWhiteSpace(p)) return p;
+            }
+
+            if (roslynSnapshot != null)
+            {
+                foreach (var proj in roslynSnapshot.Solution.Projects)
+                {
+                    if (preferredProject != null && proj.Id == preferredProject.Id) continue;
+                    var projCompilation = await roslynSnapshot.GetCompilationAsync(proj.Id, ct);
+                    if (projCompilation == null) continue;
+                    var p = ResolveAssemblyPathByName(projCompilation, cleanAsmFilter);
+                    if (!string.IsNullOrWhiteSpace(p)) return p;
+                }
+            }
+
             if (runtimeDir != null)
             {
-                if (!string.IsNullOrWhiteSpace(assemblyName))
-                {
-                    var cand1 = Path.Combine(runtimeDir, assemblyName.EndsWith(".dll", StringComparison.OrdinalIgnoreCase) ? assemblyName : assemblyName + ".dll");
-                    if (File.Exists(cand1)) assemblyPath = cand1;
-                }
-                if (assemblyPath == null && !string.IsNullOrWhiteSpace(targetTypeName))
-                {
-                    assemblyPath = ResolveRuntimeAssemblyForType(runtimeDir, NormalizeTypeNameForMetadata(targetTypeName));
-                }
+                var rtCand = Path.Combine(runtimeDir, cleanAsmFilter + ".dll");
+                if (File.Exists(rtCand)) return rtCand;
             }
         }
 
-        return assemblyPath;
+        return null;
     }
 
     private static (string TypeName, string? MemberName) SplitTypeAndMember(string fullSym)
@@ -1305,9 +1587,10 @@ public sealed class ILSpyDecompiler : IAssemblyDecompiler
         }
 
         // Check if path is in a NuGet package ref directory (e.g. /ref/net8.0/ -> /lib/net8.0/)
-        if (normalized.Contains("/ref/", StringComparison.OrdinalIgnoreCase))
+        var lastRefIdx = normalized.LastIndexOf("/ref/", StringComparison.OrdinalIgnoreCase);
+        if (lastRefIdx >= 0)
         {
-            var libCandidate = normalized.Replace("/ref/", "/lib/", StringComparison.OrdinalIgnoreCase);
+            var libCandidate = string.Concat(normalized.AsSpan(0, lastRefIdx), "/lib/", normalized.AsSpan(lastRefIdx + 5));
             if (File.Exists(libCandidate))
             {
                 return (libCandidate, false);
@@ -1399,34 +1682,88 @@ public sealed class ILSpyDecompiler : IAssemblyDecompiler
         return null;
     }
 
+    internal static (string Path, bool IsRefOnly) MapToImplementationAssemblyForTesting(string assemblyPath) =>
+        MapToImplementationAssembly(assemblyPath);
+
     private static bool AssemblyDefinesOrForwardsType(string assemblyPath, string cleanTypeName)
     {
-        CSharpDecompiler? decompiler = null;
         try
         {
-            var settings = new DecompilerSettings(LanguageVersion.CSharp10_0)
+            using var stream = File.OpenRead(assemblyPath);
+            using var peReader = new PEReader(stream);
+            if (!peReader.HasMetadata)
             {
-                ThrowOnAssemblyResolveErrors = false
-            };
-            decompiler = new CSharpDecompiler(assemblyPath, settings);
-            foreach (var candidate in EnumerateMetadataNameVariants(cleanTypeName))
-            {
-                var typeDef = decompiler.TypeSystem.MainModule.Compilation.FindType(new FullTypeName(candidate)).GetDefinition();
-                if (typeDef != null) return true;
+                return false;
             }
 
+            var reader = peReader.GetMetadataReader();
+            var candidates = new HashSet<string>(EnumerateMetadataNameVariants(cleanTypeName), StringComparer.OrdinalIgnoreCase);
             var cleanDotForm = cleanTypeName.Replace('+', '.');
-            return decompiler.TypeSystem.MainModule.TypeDefinitions.Any(t =>
-                string.Equals(t.FullName, cleanDotForm, StringComparison.OrdinalIgnoreCase) ||
-                string.Equals(t.Name, cleanTypeName, StringComparison.OrdinalIgnoreCase));
+
+            foreach (var handle in reader.TypeDefinitions)
+            {
+                var typeDef = reader.GetTypeDefinition(handle);
+                var name = reader.GetString(typeDef.Name);
+                var ns = reader.GetString(typeDef.Namespace);
+
+                if (typeDef.IsNested)
+                {
+                    var fullMeta = BuildMetadataFullName(reader, typeDef);
+                    if (candidates.Contains(fullMeta) ||
+                        string.Equals(fullMeta.Replace('+', '.'), cleanDotForm, StringComparison.OrdinalIgnoreCase))
+                    {
+                        return true;
+                    }
+                }
+                else
+                {
+                    var fullName = string.IsNullOrEmpty(ns) ? name : $"{ns}.{name}";
+                    if (candidates.Contains(fullName) ||
+                        string.Equals(name, cleanTypeName, StringComparison.OrdinalIgnoreCase))
+                    {
+                        return true;
+                    }
+                }
+            }
+
+            foreach (var handle in reader.ExportedTypes)
+            {
+                var exported = reader.GetExportedType(handle);
+                var name = reader.GetString(exported.Name);
+                var ns = reader.GetString(exported.Namespace);
+                var fullName = string.IsNullOrEmpty(ns) ? name : $"{ns}.{name}";
+                if (candidates.Contains(fullName) ||
+                    string.Equals(fullName.Replace('+', '.'), cleanDotForm, StringComparison.OrdinalIgnoreCase) ||
+                    string.Equals(name, cleanTypeName, StringComparison.OrdinalIgnoreCase))
+                {
+                    return true;
+                }
+            }
+
+            return false;
         }
         catch
         {
             return false;
         }
-        finally
+    }
+
+    private static string BuildMetadataFullName(MetadataReader reader, TypeDefinition typeDef)
+    {
+        var parts = new Stack<string>();
+        var current = typeDef;
+        while (true)
         {
-            (decompiler?.TypeSystem.MainModule.MetadataFile as IDisposable)?.Dispose();
+            parts.Push(reader.GetString(current.Name));
+            var declaringHandle = current.GetDeclaringType();
+            if (declaringHandle.IsNil)
+            {
+                var ns = reader.GetString(current.Namespace);
+                return string.IsNullOrEmpty(ns)
+                    ? string.Join("+", parts)
+                    : $"{ns}.{string.Join("+", parts)}";
+            }
+            current = reader.GetTypeDefinition(declaringHandle);
         }
     }
 

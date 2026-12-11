@@ -61,6 +61,17 @@ public static class OutputFormatter
 
         await Console.Error.WriteLineAsync($"{theme.Error($"Error [{code}]:")} {message}");
     }
+
+    public static Task WriteExceptionErrorAsync(Exception ex, string format, ColorTheme theme)
+    {
+        var code = ex switch
+        {
+            FileNotFoundException => "SOLUTION_NOT_FOUND",
+            TimeoutException => "DAEMON_TIMEOUT",
+            _ => "CLIENT_ERROR"
+        };
+        return WriteLocalErrorAsync(code, ex.Message, format, theme);
+    }
     public static string FormatReferences(FindReferencesResponse res, string? format = null, string? baseDirectory = null, bool useColor = false)
     {
         if (string.IsNullOrWhiteSpace(format)) format = GlobalOptions.GetDefaultFormat();

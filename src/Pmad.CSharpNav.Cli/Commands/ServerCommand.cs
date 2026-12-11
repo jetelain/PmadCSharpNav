@@ -113,7 +113,7 @@ public static class ServerCommand
             }
             catch (Exception ex)
             {
-                await Console.Error.WriteLineAsync(string.Format(CultureInfo.InvariantCulture, "Error: {0}", ex.Message));
+                await OutputFormatter.WriteExceptionErrorAsync(ex, format, theme);
                 return 1;
             }
         });
@@ -123,6 +123,8 @@ public static class ServerCommand
         {
             var specifiedSolution = parseResult.GetValue(globals.SolutionOption);
             var format = parseResult.GetValue(globals.FormatOption) ?? GlobalOptions.GetDefaultFormat();
+            var noColor = parseResult.GetValue(globals.NoColorOption);
+            var theme = ConsoleColorizer.ShouldUseColor(noColor) ? ColorTheme.Default : ColorTheme.None;
             try
             {
                 var solutionPath = NavDaemonClient.ResolveSolutionPath(specifiedSolution);
@@ -147,7 +149,7 @@ public static class ServerCommand
             }
             catch (Exception ex)
             {
-                await Console.Error.WriteLineAsync(string.Format(CultureInfo.InvariantCulture, "Error: {0}", ex.Message));
+                await OutputFormatter.WriteExceptionErrorAsync(ex, format, theme);
                 return 1;
             }
         });
@@ -157,6 +159,8 @@ public static class ServerCommand
         {
             var specifiedSolution = parseResult.GetValue(globals.SolutionOption);
             var format = parseResult.GetValue(globals.FormatOption) ?? GlobalOptions.GetDefaultFormat();
+            var noColor = parseResult.GetValue(globals.NoColorOption);
+            var theme = ConsoleColorizer.ShouldUseColor(noColor) ? ColorTheme.Default : ColorTheme.None;
             try
             {
                 var solutionPath = NavDaemonClient.ResolveSolutionPath(specifiedSolution, allowStandalone: true);
@@ -177,7 +181,7 @@ public static class ServerCommand
             }
             catch (Exception ex)
             {
-                await Console.Error.WriteLineAsync(string.Format(CultureInfo.InvariantCulture, "Error: {0}", ex.Message));
+                await OutputFormatter.WriteExceptionErrorAsync(ex, format, theme);
                 return 1;
             }
         });
@@ -210,7 +214,7 @@ public static class ServerCommand
             }
             catch (Exception ex)
             {
-                await Console.Error.WriteLineAsync(string.Format(CultureInfo.InvariantCulture, "Error: {0}", ex.Message));
+                await OutputFormatter.WriteExceptionErrorAsync(ex, format, theme);
                 return 1;
             }
         });

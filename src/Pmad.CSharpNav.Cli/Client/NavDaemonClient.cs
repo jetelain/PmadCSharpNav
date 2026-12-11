@@ -288,7 +288,7 @@ public sealed class NavDaemonClient : IDisposable
         return result;
     }
 
-    private static void ThrowResponseError(System.Net.HttpStatusCode statusCode, string responseContent)
+    internal static void ThrowResponseError(System.Net.HttpStatusCode statusCode, string responseContent)
     {
         ErrorResponse? err = null;
         if (!string.IsNullOrWhiteSpace(responseContent))
@@ -303,7 +303,7 @@ public sealed class NavDaemonClient : IDisposable
             }
         }
 
-        if (err != null)
+        if (err != null && (!string.IsNullOrWhiteSpace(err.Code) || !string.IsNullOrWhiteSpace(err.Message)))
         {
             throw new NavClientException(err.Code, err.Message, err.Candidates, err.Hint, err.WorkspaceRestored, err.NuGetPackagesPath);
         }
@@ -331,7 +331,7 @@ public sealed class NavDaemonClient : IDisposable
         var info = await NavDiscovery.ReadDiscoveryFileAsync(fullPath, ct);
         if (info == null || !IsProcessAlive(info.Pid) || !await PingHealthAsync(info, ct))
         {
-            NavDiscovery.DeleteDiscoveryFile(fullPath);
+            NavDiscovery.DeleteDiscoveryFile(fullPath, info?.Pid);
             return false;
         }
 

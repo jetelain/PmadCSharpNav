@@ -17,6 +17,7 @@ public sealed class RoslynSolutionWorkspace : ISolutionWorkspace, IDisposable
 {
     private readonly string _targetPath;
     private readonly SemaphoreSlim _updateLock = new(1, 1);
+    private readonly object _workspaceSwapLock = new();
     private readonly CancellationTokenSource _disposeCts = new();
     private readonly TaskCompletionSource _initTcs = new(TaskCreationOptions.RunContinuationsAsynchronously);
     private volatile string _state = "starting";
@@ -40,10 +41,22 @@ public sealed class RoslynSolutionWorkspace : ISolutionWorkspace, IDisposable
         _targetPath = Path.GetFullPath(targetPath);
     }
 
-    public async Task InitializeAsync(CancellationToken ct = default)
+    private CancellationTokenSource CreateDisposeLinkedCts(CancellationToken ct)
     {
         ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposed) != 0, this);
-        using var linkedCts = CancellationTokenSource.CreateLinkedTokenSource(ct, _disposeCts.Token);
+        try
+        {
+            return CancellationTokenSource.CreateLinkedTokenSource(ct, _disposeCts.Token);
+        }
+        catch (ObjectDisposedException)
+        {
+            throw new ObjectDisposedException(nameof(RoslynSolutionWorkspace));
+        }
+    }
+
+    public async Task InitializeAsync(CancellationToken ct = default)
+    {
+        using var linkedCts = CreateDisposeLinkedCts(ct);
 
         _state = "loading";
         try
@@ -63,6 +76,13 @@ public sealed class RoslynSolutionWorkspace : ISolutionWorkspace, IDisposable
         await _updateLock.WaitAsync(linkedCts.Token);
         try
         {
+            if (Volatile.Read(ref _currentSnapshot) != null)
+            {
+                _state = "ready";
+                _initTcs.TrySetResult();
+                return;
+            }
+
             await LoadSolutionInternalAsync(linkedCts.Token);
             _state = "ready";
             _initTcs.TrySetResult();
@@ -113,6 +133,22 @@ public sealed class RoslynSolutionWorkspace : ISolutionWorkspace, IDisposable
                 "WORKSPACE_LOADING",
                 "Workspace is currently loading. Please retry shortly.");
         }
+        catch (Exception ex) when (!ct.IsCancellationRequested)
+        {
+            var restoreInfo = Volatile.Read(ref _lastRestoreInfo);
+            if (restoreInfo is { IsRestored: false })
+            {
+                throw new Pmad.CSharpNav.Application.Exceptions.NavException(
+                    "WORKSPACE_UNHEALTHY",
+                    $"Workspace failed to load: {ex.Message}",
+                    hint: "Run 'dotnet restore' then 'csnav server reload', or pass --package <PackageId> to inspect cached NuGet packages offline.",
+                    workspaceRestored: false);
+            }
+
+            throw new Pmad.CSharpNav.Application.Exceptions.NavException(
+                "WORKSPACE_UNHEALTHY",
+                $"Workspace failed to load: {ex.Message}");
+        }
 
         snapshot = Volatile.Read(ref _currentSnapshot);
         if (snapshot == null)
@@ -127,8 +163,7 @@ public sealed class RoslynSolutionWorkspace : ISolutionWorkspace, IDisposable
 
     public async Task<IWorkspaceSnapshot> SyncDocumentAsync(string filePath, string? content = null, CancellationToken ct = default)
     {
-        ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposed) != 0, this);
-        using var linkedCts = CancellationTokenSource.CreateLinkedTokenSource(ct, _disposeCts.Token);
+        using var linkedCts = CreateDisposeLinkedCts(ct);
         await _updateLock.WaitAsync(linkedCts.Token);
         try
         {
@@ -221,7 +256,7 @@ public sealed class RoslynSolutionWorkspace : ISolutionWorkspace, IDisposable
             }
 
             var newVersion = Interlocked.Increment(ref _snapshotVersion);
-            var newSnapshot = new RoslynWorkspaceSnapshot(newSolution, _targetPath, newVersion, isStale: current.IsStale, restoreInfo: current.RestoreInfo);
+            var newSnapshot = new RoslynWorkspaceSnapshot(newSolution, _targetPath, newVersion, isStale: current.IsStale, restoreInfo: current.RestoreInfo, projectMetadata: current.ProjectMetadata);
 
             Volatile.Write(ref _currentSnapshot, newSnapshot);
             return newSnapshot;
@@ -234,23 +269,16 @@ public sealed class RoslynSolutionWorkspace : ISolutionWorkspace, IDisposable
 
     public async Task ReloadSolutionAsync(CancellationToken ct = default)
     {
-        ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposed) != 0, this);
-        using var linkedCts = CancellationTokenSource.CreateLinkedTokenSource(ct, _disposeCts.Token);
+        using var linkedCts = CreateDisposeLinkedCts(ct);
         await _updateLock.WaitAsync(linkedCts.Token);
         try
         {
             _state = "reloading";
-            // Mark current snapshot as stale while reloading in background
+            // Mark current snapshot as stale while reloading in background (preserving compilation cache)
             var current = Volatile.Read(ref _currentSnapshot);
             if (current != null)
             {
-                var staleSnapshot = new RoslynWorkspaceSnapshot(
-                    current.Solution,
-                    current.SolutionPath,
-                    current.SnapshotVersion,
-                    isStale: true,
-                    restoreInfo: current.RestoreInfo);
-                Volatile.Write(ref _currentSnapshot, staleSnapshot);
+                Volatile.Write(ref _currentSnapshot, current.WithIsStale(isStale: true));
             }
 
             await LoadSolutionInternalAsync(linkedCts.Token);
@@ -258,33 +286,28 @@ public sealed class RoslynSolutionWorkspace : ISolutionWorkspace, IDisposable
         }
         catch (Exception ex)
         {
-            WorkspaceRestoreInfo? updatedRestoreInfo = null;
-            try
+            var current = Volatile.Read(ref _currentSnapshot);
+            if (current == null)
             {
-                var fallbackMeta = WorkspaceProjectInspector.Inspect(
-                    _targetPath,
-                    Path.GetDirectoryName(_targetPath),
-                    msbuildDiagnostics: [ex.Message]);
-                updatedRestoreInfo = fallbackMeta.RestoreInfo;
-                Volatile.Write(ref _lastRestoreInfo, updatedRestoreInfo);
+                try
+                {
+                    var fallbackMeta = WorkspaceProjectInspector.Inspect(
+                        _targetPath,
+                        Path.GetDirectoryName(_targetPath),
+                        msbuildDiagnostics: [ex.Message]);
+                    Volatile.Write(ref _lastRestoreInfo, fallbackMeta.RestoreInfo);
+                }
+                catch
+                {
+                    // Best effort restore inspection on reload failure
+                }
             }
-            catch
+            else
             {
-                // Best effort restore inspection on reload failure
+                // Preserve existing solution's RestoreInfo (never mark an unrestored loaded snapshot as restored)
+                Volatile.Write(ref _currentSnapshot, current.WithIsStale(isStale: false, restoreInfo: current.RestoreInfo));
             }
 
-            // Restore ready state and non-stale snapshot if reload fails
-            var current = Volatile.Read(ref _currentSnapshot);
-            if (current != null)
-            {
-                var restored = new RoslynWorkspaceSnapshot(
-                    current.Solution,
-                    current.SolutionPath,
-                    current.SnapshotVersion,
-                    isStale: false,
-                    restoreInfo: updatedRestoreInfo ?? current.RestoreInfo);
-                Volatile.Write(ref _currentSnapshot, restored);
-            }
             _state = current != null ? "ready" : "unhealthy";
             throw;
         }
@@ -300,11 +323,15 @@ public sealed class RoslynSolutionWorkspace : ISolutionWorkspace, IDisposable
         var restoreInfo = snapshot?.RestoreInfo ?? Volatile.Read(ref _lastRestoreInfo);
         if (restoreInfo == null && File.Exists(_targetPath))
         {
-            var fallbackMeta = WorkspaceProjectInspector.Inspect(_targetPath, Path.GetDirectoryName(_targetPath));
-            if (fallbackMeta.ProjectFiles.Count > 0)
+            try
             {
+                var fallbackMeta = WorkspaceProjectInspector.Inspect(_targetPath, Path.GetDirectoryName(_targetPath));
                 restoreInfo = fallbackMeta.RestoreInfo;
                 Volatile.Write(ref _lastRestoreInfo, restoreInfo);
+            }
+            catch
+            {
+                // Best effort fallback inspection
             }
         }
         var solutionName = Path.GetFileNameWithoutExtension(_targetPath);
@@ -347,7 +374,6 @@ public sealed class RoslynSolutionWorkspace : ISolutionWorkspace, IDisposable
     [MethodImpl(MethodImplOptions.NoInlining)]
     private async Task LoadSolutionInternalAsync(CancellationToken ct)
     {
-        var oldWorkspace = Volatile.Read(ref _workspace);
         var newWorkspace = MSBuildWorkspace.Create();
         try
         {
@@ -385,13 +411,17 @@ public sealed class RoslynSolutionWorkspace : ISolutionWorkspace, IDisposable
                 diagnostics.ToList());
             Volatile.Write(ref _lastRestoreInfo, metadata.RestoreInfo);
 
-            if (Volatile.Read(ref _disposed) != 0)
+            MSBuildWorkspace? oldWorkspace;
+            lock (_workspaceSwapLock)
             {
-                newWorkspace.Dispose();
-                return;
-            }
+                if (Volatile.Read(ref _disposed) != 0)
+                {
+                    newWorkspace.Dispose();
+                    return;
+                }
 
-            Volatile.Write(ref _workspace, newWorkspace);
+                oldWorkspace = Interlocked.Exchange(ref _workspace, newWorkspace);
+            }
 
             var newVersion = Interlocked.Increment(ref _snapshotVersion);
             var newSnapshot = new RoslynWorkspaceSnapshot(
@@ -399,7 +429,8 @@ public sealed class RoslynSolutionWorkspace : ISolutionWorkspace, IDisposable
                 _targetPath,
                 newVersion,
                 isStale: false,
-                restoreInfo: metadata.RestoreInfo);
+                restoreInfo: metadata.RestoreInfo,
+                projectMetadata: metadata);
             Volatile.Write(ref _currentSnapshot, newSnapshot);
 
             oldWorkspace?.Dispose();
@@ -546,6 +577,11 @@ public sealed class RoslynSolutionWorkspace : ISolutionWorkspace, IDisposable
 
         try { _disposeCts.Cancel(); } catch { }
         _disposeCts.Dispose();
-        Interlocked.Exchange(ref _workspace, null)?.Dispose();
+        MSBuildWorkspace? workspaceToDispose;
+        lock (_workspaceSwapLock)
+        {
+            workspaceToDispose = Interlocked.Exchange(ref _workspace, null);
+        }
+        workspaceToDispose?.Dispose();
     }
 }

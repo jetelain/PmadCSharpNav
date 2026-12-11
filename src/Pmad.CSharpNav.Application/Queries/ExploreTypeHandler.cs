@@ -1,3 +1,4 @@
+using System.Runtime.ExceptionServices;
 using Pmad.CSharpNav.Application.Exceptions;
 using Pmad.CSharpNav.Application.Ports;
 using Pmad.CSharpNav.Contracts;
@@ -82,107 +83,115 @@ public sealed class ExploreTypeHandler
             }
 
             if (!string.IsNullOrWhiteSpace(request.File))
-        {
-            snapshot = await _workspace.GetCurrentSnapshotAsync(ct);
-            var line = request.Line ?? 1;
-            var col = request.Column ?? 1;
-            result = await _explorer.ExploreTypeAtLocationAsync(
-                snapshot,
-                request.File,
-                line,
-                col,
-                options,
-                ct);
-
-            if (result == null)
-            {
-                var restoreInfo = snapshot.RestoreInfo ?? _workspace.GetRestoreInfo();
-                if (restoreInfo is { IsRestored: false })
-                {
-                    var nugetPath = _packageResolver?.GetGlobalPackagesDirectory(request.WorkingDirectory);
-                    throw new NavException(
-                        "TYPE_NOT_FOUND",
-                        $"No type expression could be evaluated at {request.File}:{line}:{col}. {WorkspaceDiagnosticHelper.FormatUnrestoredPrefix(restoreInfo)}",
-                        hint: WorkspaceDiagnosticHelper.BuildUnrestoredHint(),
-                        workspaceRestored: false,
-                        nuGetPackagesPath: nugetPath);
-                }
-
-                throw new NavException(
-                    "TYPE_NOT_FOUND",
-                    $"No type expression could be evaluated at {request.File}:{line}:{col}");
-            }
-        }
-        else if (!string.IsNullOrWhiteSpace(request.Type))
-        {
-            try
             {
                 snapshot = await _workspace.GetCurrentSnapshotAsync(ct);
-            }
-            catch (Exception) when (!ct.IsCancellationRequested)
-            {
-                // Allow standalone NUGET_PACKAGES / BCL inspection even when workspace is unavailable
-            }
-
-            if (snapshot != null)
-            {
-                result = await _explorer.ExploreTypeByNameAsync(snapshot, request.Type, options, ct);
-            }
-
-            IReadOnlyList<ResolvedNuGetPackage> fallbackCandidates = [];
-            if (result == null && _packageResolver != null)
-            {
-                fallbackCandidates = await _packageResolver.ResolveFallbackPackagesOfflineAsync(
-                    request.Assembly,
-                    request.Type,
-                    request.Framework,
-                    request.WorkingDirectory,
+                var line = request.Line ?? 1;
+                var col = request.Column ?? 1;
+                result = await _explorer.ExploreTypeAtLocationAsync(
                     snapshot,
+                    request.File,
+                    line,
+                    col,
+                    options,
                     ct);
 
-                foreach (var candidate in fallbackCandidates)
+                if (result == null)
                 {
-                    var candidateResult = await _explorer.ExploreTypeInPackageAsync(candidate, request.Type, options, ct);
-                    if (candidateResult != null)
+                    var restoreInfo = snapshot.RestoreInfo ?? _workspace.GetRestoreInfo();
+                    if (restoreInfo is { IsRestored: false })
                     {
-                        resolvedPackage = candidate;
-                        result = candidateResult;
-                        break;
+                        var nugetPath = WorkspaceDiagnosticHelper.ResolveNuGetPackagesPath(_packageResolver, request.WorkingDirectory, snapshot.SolutionPath);
+                        throw new NavException(
+                            "TYPE_NOT_FOUND",
+                            $"No type expression could be evaluated at {request.File}:{line}:{col}. {WorkspaceDiagnosticHelper.FormatUnrestoredPrefix(restoreInfo)}",
+                            hint: WorkspaceDiagnosticHelper.BuildUnrestoredHint(),
+                            workspaceRestored: false,
+                            nuGetPackagesPath: nugetPath);
                     }
-                }
-            }
 
-            result ??= await _explorer.ExploreTypeInRuntimeAsync(request.Type, options, ct);
-
-            if (result == null)
-            {
-                var restoreInfo = snapshot?.RestoreInfo ?? _workspace.GetRestoreInfo();
-                var nugetPath = _packageResolver?.GetGlobalPackagesDirectory(request.WorkingDirectory);
-                if (restoreInfo is { IsRestored: false })
-                {
-                    var details = WorkspaceDiagnosticHelper.BuildUnrestoredFailureDetails(
-                        $"Type '{request.Type}'",
-                        restoreInfo,
-                        fallbackCandidates,
-                        nugetPath,
-                        request.Assembly);
                     throw new NavException(
                         "TYPE_NOT_FOUND",
-                        $"No type matching '{request.Type}' was found. {details}".Trim(),
-                        hint: WorkspaceDiagnosticHelper.BuildUnrestoredHint(request.Assembly),
-                        workspaceRestored: false,
-                        nuGetPackagesPath: nugetPath);
+                        $"No type expression could be evaluated at {request.File}:{line}:{col}");
+                }
+            }
+            else if (!string.IsNullOrWhiteSpace(request.Type))
+            {
+                Exception? workspaceException = null;
+                try
+                {
+                    snapshot = await _workspace.GetCurrentSnapshotAsync(ct);
+                }
+                catch (Exception ex) when (!ct.IsCancellationRequested)
+                {
+                    workspaceException = ex;
+                    // Allow standalone NUGET_PACKAGES / BCL inspection even when workspace is unavailable
                 }
 
-                throw new NavException(
-                    "TYPE_NOT_FOUND",
-                    $"No type matching '{request.Type}' was found.");
+                if (snapshot != null)
+                {
+                    result = await _explorer.ExploreTypeByNameAsync(snapshot, request.Type, options, ct);
+                }
+
+                IReadOnlyList<ResolvedNuGetPackage> fallbackCandidates = [];
+                if (result == null && _packageResolver != null)
+                {
+                    fallbackCandidates = await _packageResolver.ResolveFallbackPackagesOfflineAsync(
+                        request.Assembly,
+                        request.Type,
+                        request.Framework,
+                        request.WorkingDirectory,
+                        snapshot,
+                        ct);
+
+                    foreach (var candidate in fallbackCandidates)
+                    {
+                        var candidateResult = await _explorer.ExploreTypeInPackageAsync(candidate, request.Type, options, ct);
+                        if (candidateResult != null)
+                        {
+                            resolvedPackage = candidate;
+                            result = candidateResult;
+                            break;
+                        }
+                    }
+                }
+
+                result ??= await _explorer.ExploreTypeInRuntimeAsync(request.Type, options, ct);
+
+                if (result == null)
+                {
+                    if (workspaceException != null &&
+                        workspaceException is not NavException { Code: "SOLUTION_REQUIRED" })
+                    {
+                        ExceptionDispatchInfo.Capture(workspaceException).Throw();
+                    }
+
+                    var restoreInfo = snapshot?.RestoreInfo ?? _workspace.GetRestoreInfo();
+                    var nugetPath = WorkspaceDiagnosticHelper.ResolveNuGetPackagesPath(_packageResolver, request.WorkingDirectory, snapshot?.SolutionPath);
+                    if (restoreInfo is { IsRestored: false })
+                    {
+                        var details = WorkspaceDiagnosticHelper.BuildUnrestoredFailureDetails(
+                            $"Type '{request.Type}'",
+                            restoreInfo,
+                            fallbackCandidates,
+                            nugetPath,
+                            request.Assembly);
+                        throw new NavException(
+                            "TYPE_NOT_FOUND",
+                            $"No type matching '{request.Type}' was found. {details}".Trim(),
+                            hint: WorkspaceDiagnosticHelper.BuildUnrestoredHint(request.Assembly),
+                            workspaceRestored: false,
+                            nuGetPackagesPath: nugetPath);
+                    }
+
+                    throw new NavException(
+                        "TYPE_NOT_FOUND",
+                        $"No type matching '{request.Type}' was found.");
+                }
             }
-        }
-        else
-        {
-            throw new NavException("INVALID_REQUEST", "Either Type or File+Line+Column must be provided.");
-        }
+            else
+            {
+                throw new NavException("INVALID_REQUEST", "Either Type or File+Line+Column must be provided.");
+            }
         }
 
         var typeSummary = new TypeSummaryDto(

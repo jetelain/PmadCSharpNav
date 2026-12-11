@@ -10,6 +10,7 @@ using Pmad.CSharpNav.Contracts;
 
 namespace Pmad.CSharpNav.IntegrationTests;
 
+[Collection("EnvironmentSensitive")]
 public sealed class NuGetPackageIntegrationTests : IAsyncLifetime
 {
     private readonly string _tempRoot;
@@ -341,7 +342,8 @@ public sealed class NuGetPackageIntegrationTests : IAsyncLifetime
         try
         {
             // 1. csnav server status (starts daemon and inspects unrestored state)
-            var (_, _, _) = await RunCliAsync("server start", repoDir, nugetCacheDir);
+            var (startExit, _, startErr) = await RunCliAsync("server start", repoDir, nugetCacheDir);
+            startExit.Should().Be(0, because: $"stderr: {startErr}");
             var (statusJsonExit, statusJsonOut, statusJsonErr) = await RunCliAsync("server status --format json", repoDir, nugetCacheDir);
             statusJsonExit.Should().Be(0, because: $"stderr: {statusJsonErr}");
             var status = NavJsonSerializer.Deserialize<WorkspaceStatusResponse>(statusJsonOut);
@@ -506,9 +508,12 @@ public sealed class NuGetPackageIntegrationTests : IAsyncLifetime
         cleanPsi.Environment["CSNAV_PACKAGES_DIR"] = nonExistentDir;
         using (var cleanProc = Process.Start(cleanPsi)!)
         {
-            var cleanOut = await cleanProc.StandardOutput.ReadToEndAsync();
+            var cleanOutTask = cleanProc.StandardOutput.ReadToEndAsync();
+            var cleanErrTask = cleanProc.StandardError.ReadToEndAsync();
             await cleanProc.WaitForExitAsync();
-            cleanProc.ExitCode.Should().Be(0);
+            var cleanOut = await cleanOutTask;
+            var cleanErr = await cleanErrTask;
+            cleanProc.ExitCode.Should().Be(0, because: $"stderr: {cleanErr}");
             var cleanRes = NavJsonSerializer.Deserialize<PackageCleanResponse>(cleanOut);
             cleanRes!.RemovedPackages.Should().Be(0);
         }

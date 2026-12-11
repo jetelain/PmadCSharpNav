@@ -2,6 +2,7 @@ using System.Collections.Concurrent;
 using System.Diagnostics;
 using System.IO.Compression;
 using System.Net;
+using System.Runtime.InteropServices;
 using System.Text.Json;
 using System.Text.RegularExpressions;
 using System.Xml;
@@ -46,7 +47,6 @@ public sealed partial class NuGetPackageResolver : INuGetPackageResolver
 
     private static readonly string[] s_skippedDependencyPrefixes =
     [
-        "System.",
         "Microsoft.NETCore.",
         "runtime."
     ];
@@ -59,15 +59,69 @@ public sealed partial class NuGetPackageResolver : INuGetPackageResolver
         "Microsoft.Win32.Primitives"
     };
 
+    private static readonly HashSet<string> s_legacySystemFacadeIds = new(StringComparer.OrdinalIgnoreCase)
+    {
+        "System.Runtime",
+        "System.Collections",
+        "System.Diagnostics.Debug",
+        "System.Globalization",
+        "System.IO",
+        "System.Linq",
+        "System.Reflection",
+        "System.Resources.ResourceManager",
+        "System.Runtime.Extensions",
+        "System.Runtime.Handles",
+        "System.Runtime.InteropServices",
+        "System.Text.Encoding",
+        "System.Text.Encoding.Extensions",
+        "System.Threading",
+        "System.Threading.Tasks"
+    };
+
+    private const int MaxCachedRepositories = 64;
+    private static readonly ConcurrentDictionary<string, SourceRepository> s_repositoryCache = new(StringComparer.Ordinal);
+
     private readonly Func<string> _getPackagesDirectory;
+    private readonly bool _hasCustomPackagesDir;
     private readonly Func<string?>? _globalPackagesFolderProvider;
 
     public NuGetPackageResolver(
         Func<string>? packagesDirectoryProvider = null,
         Func<string?>? globalPackagesFolderProvider = null)
     {
+        _hasCustomPackagesDir = packagesDirectoryProvider != null;
         _getPackagesDirectory = packagesDirectoryProvider ?? NavDiscovery.GetPackagesDirectoryPath;
         _globalPackagesFolderProvider = globalPackagesFolderProvider;
+    }
+
+    private string GetWritablePackagesDirectory() =>
+        _hasCustomPackagesDir ? _getPackagesDirectory() : NavDiscovery.GetPackagesDirectory();
+
+    private static string? ResolveEffectiveWorkspaceDirectory(string? workspaceDirectory, IWorkspaceSnapshot? snapshot) =>
+        !string.IsNullOrWhiteSpace(workspaceDirectory)
+            ? workspaceDirectory
+            : (!string.IsNullOrWhiteSpace(snapshot?.SolutionPath) && !NavDiscovery.IsStandalone(snapshot.SolutionPath)
+                ? Path.GetDirectoryName(snapshot.SolutionPath)
+                : null);
+
+    private static WorkspaceProjectMetadata GetWorkspaceMetadata(
+        RoslynWorkspaceSnapshot? roslynSnapshot,
+        IWorkspaceSnapshot? snapshot,
+        string? effectiveWorkspaceDir) =>
+        roslynSnapshot?.ProjectMetadata ?? WorkspaceProjectInspector.Inspect(
+            snapshot?.SolutionPath,
+            effectiveWorkspaceDir,
+            roslynSnapshot?.Solution);
+
+    private static SourceRepository GetOrCreateRepository(PackageSource source)
+    {
+        if (s_repositoryCache.Count >= MaxCachedRepositories)
+        {
+            s_repositoryCache.Clear();
+        }
+
+        var key = $"{source.Source}|{source.Name}|{source.IsEnabled}|{source.Credentials?.Username}";
+        return s_repositoryCache.GetOrAdd(key, _ => Repository.Factory.GetCoreV3(source));
     }
 
     public string GetGlobalPackagesDirectory(string? workspaceDirectory = null)
@@ -136,21 +190,14 @@ public sealed partial class NuGetPackageResolver : INuGetPackageResolver
     {
         var (packageId, explicitVersion) = ParsePackageSpec(packageSpec, packageVersion);
         var roslynSnapshot = snapshot as RoslynWorkspaceSnapshot;
-        var effectiveWorkspaceDir = !string.IsNullOrWhiteSpace(workspaceDirectory)
-            ? workspaceDirectory
-            : (!string.IsNullOrWhiteSpace(snapshot?.SolutionPath) && !NavDiscovery.IsStandalone(snapshot.SolutionPath)
-                ? Path.GetDirectoryName(snapshot.SolutionPath)
-                : null);
+        var effectiveWorkspaceDir = ResolveEffectiveWorkspaceDirectory(workspaceDirectory, snapshot);
 
         var (sources, settings) = ResolveSources(nugetSource, effectiveWorkspaceDir);
-        var allRepositories = sources.Select(Repository.Factory.GetCoreV3).ToList();
+        var allRepositories = sources.Select(GetOrCreateRepository).ToList();
         var hasExplicitNuGetSource = !string.IsNullOrWhiteSpace(nugetSource);
         var primaryRepositories = FilterRepositoriesByPackageSourceMapping(allRepositories, settings, packageId, hasExplicitNuGetSource);
         var globalPackagesFolder = GetGlobalPackagesFolder(settings);
-        var workspaceMeta = WorkspaceProjectInspector.Inspect(
-            snapshot?.SolutionPath,
-            effectiveWorkspaceDir,
-            roslynSnapshot?.Solution);
+        var workspaceMeta = GetWorkspaceMetadata(roslynSnapshot, snapshot, effectiveWorkspaceDir);
 
         var preferredNuGetTfm = InferTargetFramework(targetFramework, roslynSnapshot, workspaceMeta);
         var allowTfmFallback = string.IsNullOrWhiteSpace(targetFramework);
@@ -228,18 +275,11 @@ public sealed partial class NuGetPackageResolver : INuGetPackageResolver
         CancellationToken ct = default)
     {
         var roslynSnapshot = snapshot as RoslynWorkspaceSnapshot;
-        var effectiveWorkspaceDir = !string.IsNullOrWhiteSpace(workspaceDirectory)
-            ? workspaceDirectory
-            : (!string.IsNullOrWhiteSpace(snapshot?.SolutionPath) && !NavDiscovery.IsStandalone(snapshot.SolutionPath)
-                ? Path.GetDirectoryName(snapshot.SolutionPath)
-                : null);
+        var effectiveWorkspaceDir = ResolveEffectiveWorkspaceDirectory(workspaceDirectory, snapshot);
 
         var settings = TryLoadSettings(effectiveWorkspaceDir);
         var globalPackagesFolder = GetGlobalPackagesFolder(settings);
-        var workspaceMeta = WorkspaceProjectInspector.Inspect(
-            snapshot?.SolutionPath,
-            effectiveWorkspaceDir,
-            roslynSnapshot?.Solution);
+        var workspaceMeta = GetWorkspaceMetadata(roslynSnapshot, snapshot, effectiveWorkspaceDir);
 
         var preferredNuGetTfm = InferTargetFramework(targetFramework, roslynSnapshot, workspaceMeta);
         var allowTfmFallback = string.IsNullOrWhiteSpace(targetFramework);
@@ -342,11 +382,11 @@ public sealed partial class NuGetPackageResolver : INuGetPackageResolver
             var directMatch = await TryResolveSingleOfflineAsync(cleanAsm);
             if (directMatch != null)
             {
-                results.Add(directMatch);
                 var containsRequestedAsm = directMatch.AllAssemblyPaths.Any(p =>
                     string.Equals(Path.GetFileNameWithoutExtension(p), cleanAsm, StringComparison.OrdinalIgnoreCase));
                 if (containsRequestedAsm)
                 {
+                    results.Add(directMatch);
                     return results;
                 }
             }
@@ -515,8 +555,9 @@ public sealed partial class NuGetPackageResolver : INuGetPackageResolver
         }
 
         var trimmedQuery = request.Query.Trim();
-        var (sources, _) = ResolveSources(request.NuGetSource, request.WorkingDirectory);
-        var repositories = sources.Select(Repository.Factory.GetCoreV3).ToList();
+        var (sources, settings) = ResolveSources(request.NuGetSource, request.WorkingDirectory);
+        var hasExplicitNuGetSource = !string.IsNullOrWhiteSpace(request.NuGetSource);
+        var allRepositories = sources.Select(GetOrCreateRepository).ToList();
 
         var limit = Math.Clamp(request.Limit, 1, NavConstants.PackageSearchMaxLimit);
         var offset = Math.Clamp(request.Offset, 0, 10_000);
@@ -538,11 +579,16 @@ public sealed partial class NuGetPackageResolver : INuGetPackageResolver
 
         if (request.ExactMatch)
         {
+            var exactRepositories = FilterRepositoriesByPackageSourceMapping(
+                allRepositories,
+                settings,
+                trimmedQuery,
+                hasExplicitNuGetSource);
             var exactHits = new List<(IPackageSearchMetadata Meta, int Order)>();
             var searchFilter = new SearchFilter(includePrerelease: request.Prerelease);
 
             await Parallel.ForEachAsync(
-                repositories.Select((repo, index) => (repo, index)),
+                exactRepositories.Select((repo, index) => (repo, index)),
                 new ParallelOptions { MaxDegreeOfParallelism = 4, CancellationToken = ct },
                 async (item, token) =>
                 {
@@ -600,7 +646,7 @@ public sealed partial class NuGetPackageResolver : INuGetPackageResolver
                     {
                         lock (gate)
                         {
-                            failureMessages.Add($"{SanitizeSourceForError(item.repo.PackageSource.Source)}: {ex.Message}");
+                            failureMessages.Add($"{SanitizeSourceForError(item.repo.PackageSource.Source)}: {SanitizeErrorMessage(ex.Message)}");
                         }
                     }
                 });
@@ -625,9 +671,14 @@ public sealed partial class NuGetPackageResolver : INuGetPackageResolver
                 NextOffset: truncated ? offset + paged.Count : null);
         }
 
+        var repositories = allRepositories;
         var isSingleFeedRelevance = repositories.Count == 1 && sortBy == "relevance";
+        if (!isSingleFeedRelevance)
+        {
+            offset = Math.Clamp(offset, 0, Math.Max(0, 1000 - limit));
+        }
         var fetchSkip = isSingleFeedRelevance ? offset : 0;
-        var fetchTake = isSingleFeedRelevance ? limit + 1 : Math.Max(offset + limit + 1, 100);
+        var fetchTake = isSingleFeedRelevance ? Math.Min(1000, limit + 1) : Math.Min(1000, Math.Max(offset + limit + 1, 100));
         var collected = new List<(IPackageSearchMetadata Meta, int Order)>();
         var filter = new SearchFilter(includePrerelease: request.Prerelease);
         var repoCount = Math.Max(1, repositories.Count);
@@ -675,7 +726,7 @@ public sealed partial class NuGetPackageResolver : INuGetPackageResolver
                 {
                     lock (gate)
                     {
-                        failureMessages.Add($"{SanitizeSourceForError(item.repo.PackageSource.Source)}: {ex.Message}");
+                        failureMessages.Add($"{SanitizeSourceForError(item.repo.PackageSource.Source)}: {SanitizeErrorMessage(ex.Message)}");
                     }
                 }
             });
@@ -722,20 +773,13 @@ public sealed partial class NuGetPackageResolver : INuGetPackageResolver
     {
         var (packageId, explicitVersion) = ParsePackageSpec(request.Package, request.Version);
         var roslynSnapshot = snapshot as RoslynWorkspaceSnapshot;
-        var effectiveWorkspaceDir = !string.IsNullOrWhiteSpace(request.WorkingDirectory)
-            ? request.WorkingDirectory
-            : (!string.IsNullOrWhiteSpace(snapshot?.SolutionPath) && !NavDiscovery.IsStandalone(snapshot.SolutionPath)
-                ? Path.GetDirectoryName(snapshot.SolutionPath)
-                : null);
+        var effectiveWorkspaceDir = ResolveEffectiveWorkspaceDirectory(request.WorkingDirectory, snapshot);
 
         var (sources, settings) = ResolveSources(request.NuGetSource, effectiveWorkspaceDir);
         var hasExplicitNuGetSource = !string.IsNullOrWhiteSpace(request.NuGetSource);
-        var allRepositories = sources.Select(Repository.Factory.GetCoreV3).ToList();
+        var allRepositories = sources.Select(GetOrCreateRepository).ToList();
         var repositories = FilterRepositoriesByPackageSourceMapping(allRepositories, settings, packageId, hasExplicitNuGetSource);
-        var workspaceMeta = WorkspaceProjectInspector.Inspect(
-            snapshot?.SolutionPath,
-            effectiveWorkspaceDir,
-            roslynSnapshot?.Solution);
+        var workspaceMeta = GetWorkspaceMetadata(roslynSnapshot, snapshot, effectiveWorkspaceDir);
 
         var (resolvedVersion, _) = await ResolveTargetVersionAsync(
             packageId,
@@ -847,7 +891,7 @@ public sealed partial class NuGetPackageResolver : INuGetPackageResolver
                     continue;
                 }
 
-                var readmeUrl = ExpandReadmeTemplateUri(templateUri, idLower, verLower);
+                var readmeUrl = ExpandReadmeTemplateUri(templateUri, idLower, verLower, repo.PackageSource.SourceUri);
                 if (readmeUrl == null)
                 {
                     continue;
@@ -868,8 +912,11 @@ public sealed partial class NuGetPackageResolver : INuGetPackageResolver
                     var (canonicalId, _, projectUrl) = await TryFetchMetadataFromRepoAsync(
                         repo, packageId, resolvedVersion, cacheContext, ct);
 
+                    var writableRoot = GetWritablePackagesDirectory();
+                    var writablePkgDir = Path.Combine(writableRoot, idLower, verLower);
+                    var writableLockPath = Path.Combine(writableRoot, $"{idLower}.{verLower}.lock");
                     await TrySaveReadmeOnlyCacheAsync(
-                        packagesRoot, csnavPkgDir, lockPath, content, canonicalId ?? packageId, projectUrl, ct);
+                        writableRoot, writablePkgDir, writableLockPath, content, canonicalId ?? packageId, projectUrl, ct);
 
                     return new PackageReadmeResponse(
                         PackageId: canonicalId ?? packageId,
@@ -939,7 +986,10 @@ public sealed partial class NuGetPackageResolver : INuGetPackageResolver
             ProjectUrl: metaUrl);
     }
 
-    internal static string? ExpandReadmeTemplateUri(Uri templateUri, string idLower, string verLower)
+    internal static string? ExpandReadmeTemplateUri(Uri templateUri, string idLower, string verLower) =>
+        ExpandReadmeTemplateUri(templateUri, idLower, verLower, sourceUri: null);
+
+    internal static string? ExpandReadmeTemplateUri(Uri templateUri, string idLower, string verLower, Uri? sourceUri)
     {
         var template = templateUri.OriginalString;
         var escapedId = Uri.EscapeDataString(idLower);
@@ -956,7 +1006,19 @@ public sealed partial class NuGetPackageResolver : INuGetPackageResolver
             return null;
         }
 
-        return result.Scheme is "http" or "https" ? result.AbsoluteUri : null;
+        if (result.Scheme is not ("http" or "https"))
+        {
+            return null;
+        }
+
+        if (sourceUri != null &&
+            sourceUri.Scheme.Equals("https", StringComparison.OrdinalIgnoreCase) &&
+            !result.Scheme.Equals("https", StringComparison.OrdinalIgnoreCase))
+        {
+            return null;
+        }
+
+        return result.AbsoluteUri;
     }
 
     private static async Task<HttpResponseMessage> SendReadmeGetAsync(
@@ -964,17 +1026,10 @@ public sealed partial class NuGetPackageResolver : INuGetPackageResolver
         string readmeUrl,
         CancellationToken ct)
     {
+        HttpHandlerResource? handlerResource = null;
         try
         {
-            var handlerResource = await repo.GetResourceAsync<HttpHandlerResource>(ct);
-            if (handlerResource?.MessageHandler != null)
-            {
-                using var repoClient = new HttpClient(handlerResource.MessageHandler, disposeHandler: false)
-                {
-                    Timeout = TimeSpan.FromSeconds(15)
-                };
-                return await repoClient.GetAsync(readmeUrl, HttpCompletionOption.ResponseHeadersRead, ct);
-            }
+            handlerResource = await repo.GetResourceAsync<HttpHandlerResource>(ct);
         }
         catch (OperationCanceledException) when (ct.IsCancellationRequested)
         {
@@ -982,7 +1037,27 @@ public sealed partial class NuGetPackageResolver : INuGetPackageResolver
         }
         catch
         {
-            // Fall back to shared HttpClient
+            // Fall back to shared HttpClient if handler resource lookup fails
+        }
+
+        if (handlerResource?.MessageHandler != null &&
+            Uri.TryCreate(readmeUrl, UriKind.Absolute, out var targetUri))
+        {
+            var sourceUri = repo.PackageSource.SourceUri;
+            var hasCreds = repo.PackageSource.Credentials != null;
+            var sameOriginOrNoCreds = !hasCreds ||
+                (sourceUri != null &&
+                 string.Equals(sourceUri.Host, targetUri.Host, StringComparison.OrdinalIgnoreCase) &&
+                 string.Equals(sourceUri.Scheme, targetUri.Scheme, StringComparison.OrdinalIgnoreCase));
+
+            if (sameOriginOrNoCreds)
+            {
+                using var repoClient = new HttpClient(handlerResource.MessageHandler, disposeHandler: false)
+                {
+                    Timeout = TimeSpan.FromSeconds(15)
+                };
+                return await repoClient.GetAsync(readmeUrl, HttpCompletionOption.ResponseHeadersRead, ct);
+            }
         }
 
         return await s_httpClient.GetAsync(readmeUrl, HttpCompletionOption.ResponseHeadersRead, ct);
@@ -1115,7 +1190,23 @@ public sealed partial class NuGetPackageResolver : INuGetPackageResolver
             return builder.Uri.GetLeftPart(UriPartial.Path);
         }
 
-        return source;
+        return SanitizeErrorMessage(source);
+    }
+
+    internal static string SanitizeErrorMessage(string? message)
+    {
+        if (string.IsNullOrEmpty(message))
+        {
+            return string.Empty;
+        }
+
+        return UrlWithCredentialsOrQueryRegex().Replace(message, m =>
+        {
+            var scheme = m.Groups["scheme"].Value;
+            var host = m.Groups["host"].Value;
+            var path = m.Groups["path"].Value;
+            return $"{scheme}{host}{path}";
+        });
     }
 
     private static IReadOnlyList<SourceRepository> FilterRepositoriesByPackageSourceMapping(
@@ -1186,7 +1277,7 @@ public sealed partial class NuGetPackageResolver : INuGetPackageResolver
             {
                 if (!Uri.TryCreate(trimmed, UriKind.Absolute, out _))
                 {
-                    throw new NavException("NUGET_SOURCE_UNAVAILABLE", $"Invalid NuGet source URL '{nugetSource}'.");
+                    throw new NavException("NUGET_SOURCE_UNAVAILABLE", $"Invalid NuGet source URL '{SanitizeSourceForError(nugetSource)}'.");
                 }
                 return ([new PackageSource(trimmed)], settings);
             }
@@ -1218,6 +1309,13 @@ public sealed partial class NuGetPackageResolver : INuGetPackageResolver
             return (enabledSources, settings);
         }
 
+        if (configuredSources.Count > 0)
+        {
+            throw new NavException(
+                "NUGET_SOURCE_UNAVAILABLE",
+                "All configured NuGet sources in nuget.config are disabled. Enable a source or pass --nuget-source <source>.");
+        }
+
         return ([new PackageSource("https://api.nuget.org/v3/index.json", "nuget.org")], settings);
     }
 
@@ -1237,7 +1335,12 @@ public sealed partial class NuGetPackageResolver : INuGetPackageResolver
         }
 
         // 1. Workspace version match (MetadataReferences + obj/project.assets.json + .csproj + Directory.Packages.props)
-        var workspaceVersion = TryResolveVersionFromWorkspace(snapshot, workspaceMeta, packageId, settings);
+        var workspaceVersion = TryResolveVersionFromWorkspace(
+            snapshot,
+            workspaceMeta,
+            packageId,
+            settings,
+            allowCachedRangeResolution: !hasExplicitNuGetSource);
         if (workspaceVersion != null)
         {
             return (workspaceVersion, "workspace");
@@ -1251,7 +1354,7 @@ public sealed partial class NuGetPackageResolver : INuGetPackageResolver
             var localVersions = FindCachedVersions(packageId, settings);
             if (workspaceRange != null)
             {
-                localVersions = localVersions.Where(v => workspaceRange.Satisfies(v)).ToList();
+                localVersions = localVersions.Where(v => SatisfiesVersionRange(workspaceRange, v)).ToList();
             }
             if (localVersions.Count > 0)
             {
@@ -1306,13 +1409,13 @@ public sealed partial class NuGetPackageResolver : INuGetPackageResolver
                 {
                     lock (gate)
                     {
-                        failureMessages.Add($"{SanitizeSourceForError(repo.PackageSource.Source)}: {ex.Message}");
+                        failureMessages.Add($"{SanitizeSourceForError(repo.PackageSource.Source)}: {SanitizeErrorMessage(ex.Message)}");
                     }
                 }
             });
 
         var filteredVersions = workspaceRange != null
-            ? allVersions.Where(v => workspaceRange.Satisfies(v)).ToList()
+            ? allVersions.Where(v => SatisfiesVersionRange(workspaceRange, v)).ToList()
             : allVersions;
 
         if (filteredVersions.Count > 0)
@@ -1324,7 +1427,7 @@ public sealed partial class NuGetPackageResolver : INuGetPackageResolver
         var offlineVersions = FindCachedVersions(packageId, settings);
         if (workspaceRange != null)
         {
-            offlineVersions = offlineVersions.Where(v => workspaceRange.Satisfies(v)).ToList();
+            offlineVersions = offlineVersions.Where(v => SatisfiesVersionRange(workspaceRange, v)).ToList();
         }
         if (offlineVersions.Count > 0)
         {
@@ -1348,6 +1451,11 @@ public sealed partial class NuGetPackageResolver : INuGetPackageResolver
             nuGetPackagesPath: globalPackagesFolder);
     }
 
+    internal static bool SatisfiesVersionRange(VersionRange range, NuGetVersion version) =>
+        range.IsFloating
+            ? (range.Float.Satisfies(version) && range.Satisfies(version))
+            : range.Satisfies(version);
+
     private static NuGetVersion SelectBestVersion(IEnumerable<NuGetVersion> versions)
     {
         var distinct = versions.Distinct().ToList();
@@ -1359,7 +1467,8 @@ public sealed partial class NuGetPackageResolver : INuGetPackageResolver
         RoslynWorkspaceSnapshot? snapshot,
         WorkspaceProjectMetadata? workspaceMeta,
         string packageId,
-        ISettings settings)
+        ISettings settings,
+        bool allowCachedRangeResolution = true)
     {
         var idLower = packageId.ToLowerInvariant();
         var foundVersions = new List<NuGetVersion>();
@@ -1483,18 +1592,23 @@ public sealed partial class NuGetPackageResolver : INuGetPackageResolver
 
                 if (VersionRange.TryParse(trimmed, out var range))
                 {
-                    cachedForPkg ??= FindCachedVersions(packageId, settings);
-                    var matching = cachedForPkg.Where(v => range.Satisfies(v)).ToList();
-                    if (matching.Count > 0)
+                    if (allowCachedRangeResolution)
                     {
-                        foundVersions.Add(SelectBestVersion(matching));
+                        cachedForPkg ??= FindCachedVersions(packageId, settings);
+                        var matching = cachedForPkg.Where(v => SatisfiesVersionRange(range, v)).ToList();
+                        if (matching.Count > 0)
+                        {
+                            foundVersions.Add(SelectBestVersion(matching));
+                            return;
+                        }
                     }
-                    else if (range.IsMinInclusive &&
-                             !range.IsFloating &&
-                             range.HasUpperBound &&
-                             range.IsMaxInclusive &&
-                             range.MinVersion != null &&
-                             range.MinVersion == range.MaxVersion)
+
+                    if (range.IsMinInclusive &&
+                        !range.IsFloating &&
+                        range.HasUpperBound &&
+                        range.IsMaxInclusive &&
+                        range.MinVersion != null &&
+                        range.MinVersion == range.MaxVersion)
                     {
                         foundVersions.Add(range.MinVersion);
                     }
@@ -1799,7 +1913,7 @@ public sealed partial class NuGetPackageResolver : INuGetPackageResolver
 
         var idLower = packageId.ToLowerInvariant();
         var verLower = version.ToNormalizedString().ToLowerInvariant();
-        var packagesRoot = _getPackagesDirectory();
+        var packagesRoot = GetWritablePackagesDirectory();
         var csnavPkgDir = Path.Combine(packagesRoot, idLower, verLower);
         var completeMarker = Path.Combine(csnavPkgDir, ".complete");
         var globalPackagesFolder = GetGlobalPackagesFolder(settings);
@@ -1891,14 +2005,14 @@ public sealed partial class NuGetPackageResolver : INuGetPackageResolver
                 {
                     throw;
                 }
-                catch (Exception ex) when (ex is InvalidDataException or XmlException or PackagingException)
+                catch (Exception ex) when (ex is InvalidDataException or PackageSizeLimitExceededException or XmlException or PackagingException)
                 {
                     responded = true;
-                    corruptErrors.Add($"{SanitizeSourceForError(repo.PackageSource.Source)}: {ex.Message}");
+                    corruptErrors.Add($"{SanitizeSourceForError(repo.PackageSource.Source)}: {SanitizeErrorMessage(ex.Message)}");
                 }
                 catch (Exception ex)
                 {
-                    errors.Add($"{SanitizeSourceForError(repo.PackageSource.Source)}: {ex.Message}");
+                    errors.Add($"{SanitizeSourceForError(repo.PackageSource.Source)}: {SanitizeErrorMessage(ex.Message)}");
                 }
             }
 
@@ -1915,6 +2029,9 @@ public sealed partial class NuGetPackageResolver : INuGetPackageResolver
                 var cachedNote = otherCached.Count > 0
                     ? $" Cached version(s) found in '{globalPackagesFolder}': {string.Join(", ", otherCached.OrderByDescending(v => v).Select(v => v.ToNormalizedString()))}. Pass --package {packageId}@<version> to inspect a cached version."
                     : $" Ensure '{packageId}@{version.ToNormalizedString()}' is cached under '{globalPackagesFolder}' when running offline.";
+                var partialErrorsNote = errors.Count > 0
+                    ? $" Source errors: {string.Join("; ", errors)}."
+                    : string.Empty;
 
                 if (!responded && errors.Count > 0)
                 {
@@ -1927,7 +2044,7 @@ public sealed partial class NuGetPackageResolver : INuGetPackageResolver
 
                 throw new NavException(
                     "PACKAGE_NOT_FOUND",
-                    $"Package '{packageId}@{version.ToNormalizedString()}' was not found in NUGET_PACKAGES ('{globalPackagesFolder}') or any configured NuGet source.",
+                    $"Package '{packageId}@{version.ToNormalizedString()}' was not found in NUGET_PACKAGES ('{globalPackagesFolder}') or any configured NuGet source.{partialErrorsNote}",
                     hint: cachedNote.Trim(),
                     nuGetPackagesPath: globalPackagesFolder);
             }
@@ -1941,16 +2058,23 @@ public sealed partial class NuGetPackageResolver : INuGetPackageResolver
 
                 string? readmeEntryPath = null;
                 ZipArchiveEntry? nuspecEntry = null;
+                var stagedLibRoot = Path.Combine(stagingDir, "lib");
+                var stagedRefRoot = Path.Combine(stagingDir, "ref");
 
                 foreach (var entry in archive.Entries)
                 {
                     ct.ThrowIfCancellationRequested();
-                    if (string.IsNullOrEmpty(entry.Name))
+                    var normalizedEntry = entry.FullName.Replace('\\', '/').TrimStart('/');
+                    if (string.IsNullOrEmpty(normalizedEntry) || normalizedEntry.EndsWith('/'))
                     {
                         continue;
                     }
 
-                    var normalizedEntry = entry.FullName.Replace('\\', '/').TrimStart('/');
+                    if (normalizedEntry.Split('/').Any(seg => seg == ".."))
+                    {
+                        throw new InvalidOperationException($"Unsafe archive entry path '{entry.FullName}'.");
+                    }
+
                     if (!normalizedEntry.Contains('/', StringComparison.Ordinal) &&
                         normalizedEntry.EndsWith(".nuspec", StringComparison.OrdinalIgnoreCase))
                     {
@@ -1958,10 +2082,15 @@ public sealed partial class NuGetPackageResolver : INuGetPackageResolver
                         continue;
                     }
 
-                    if (normalizedEntry.StartsWith("lib/", StringComparison.OrdinalIgnoreCase) ||
-                        normalizedEntry.StartsWith("ref/", StringComparison.OrdinalIgnoreCase))
+                    if (normalizedEntry.StartsWith("lib/", StringComparison.OrdinalIgnoreCase))
                     {
-                        ExtractEntrySafely(entry, stagingDir, normalizedEntry, ref totalExtractedBytes, ct);
+                        totalExtractedBytes = await ExtractEntrySafelyAsync(
+                            entry, stagedLibRoot, normalizedEntry["lib/".Length..], totalExtractedBytes, ct);
+                    }
+                    else if (normalizedEntry.StartsWith("ref/", StringComparison.OrdinalIgnoreCase))
+                    {
+                        totalExtractedBytes = await ExtractEntrySafelyAsync(
+                            entry, stagedRefRoot, normalizedEntry["ref/".Length..], totalExtractedBytes, ct);
                     }
                 }
 
@@ -1972,7 +2101,8 @@ public sealed partial class NuGetPackageResolver : INuGetPackageResolver
 
                     using var nuspecStream = File.OpenRead(stagedNuspec);
                     var reader = new NuspecReader(nuspecStream);
-                    extractedId = reader.GetId() ?? packageId;
+                    var rawId = reader.GetId();
+                    extractedId = !string.IsNullOrWhiteSpace(rawId) ? rawId : packageId;
                     readmeEntryPath = NormalizeArchiveRelativePath(reader.GetReadme());
                 }
 
@@ -2012,12 +2142,25 @@ public sealed partial class NuGetPackageResolver : INuGetPackageResolver
             await File.WriteAllTextAsync(Path.Combine(stagingDir, ".complete"), string.Empty, CancellationToken.None);
 
             Directory.CreateDirectory(Path.GetDirectoryName(csnavPkgDir)!);
+            string? trashDir = null;
             if (Directory.Exists(csnavPkgDir))
             {
-                Directory.Delete(csnavPkgDir, recursive: true);
+                trashDir = Path.Combine(packagesRoot, $"{idLower}.{verLower}.trash.{Guid.NewGuid():N}");
+                MoveDirectoryWithRetry(csnavPkgDir, trashDir);
             }
 
             Directory.Move(stagingDir, csnavPkgDir);
+            if (trashDir != null && Directory.Exists(trashDir))
+            {
+                try
+                {
+                    Directory.Delete(trashDir, recursive: true);
+                }
+                catch
+                {
+                    // Best effort cleanup of replaced directory
+                }
+            }
             return (csnavPkgDir, true, extractedId);
         }
         finally
@@ -2051,13 +2194,36 @@ public sealed partial class NuGetPackageResolver : INuGetPackageResolver
         return normalized;
     }
 
-    private static void ExtractEntrySafely(
+    private static void MoveDirectoryWithRetry(string sourceDir, string destinationDir)
+    {
+        for (int attempt = 0; attempt < 5; attempt++)
+        {
+            try
+            {
+                Directory.Move(sourceDir, destinationDir);
+                return;
+            }
+            catch (Exception ex) when ((ex is IOException or UnauthorizedAccessException) && attempt < 4)
+            {
+                Thread.Sleep(50);
+            }
+        }
+
+        Directory.Move(sourceDir, destinationDir);
+    }
+
+    private static async Task<long> ExtractEntrySafelyAsync(
         ZipArchiveEntry entry,
         string targetRoot,
         string normalizedRelativePath,
-        ref long totalExtractedBytes,
+        long totalExtractedBytes,
         CancellationToken ct)
     {
+        if (string.IsNullOrWhiteSpace(normalizedRelativePath))
+        {
+            throw new InvalidOperationException($"Unsafe archive entry path '{entry.FullName}'.");
+        }
+
         var fullRoot = Path.GetFullPath(targetRoot);
         if (!fullRoot.EndsWith(Path.DirectorySeparatorChar))
         {
@@ -2078,9 +2244,7 @@ public sealed partial class NuGetPackageResolver : INuGetPackageResolver
         }
 
         Directory.CreateDirectory(Path.GetDirectoryName(destinationPath)!);
-        using var src = entry.Open();
-        using var dst = File.Create(destinationPath);
-        CopyBounded(src, dst, ref totalExtractedBytes, ct);
+        return await ExtractStreamBoundedAsync(entry, destinationPath, totalExtractedBytes, ct);
     }
 
     private static async Task<long> ExtractStreamBoundedAsync(
@@ -2106,21 +2270,7 @@ public sealed partial class NuGetPackageResolver : INuGetPackageResolver
         return totalExtractedBytes;
     }
 
-    private static void CopyBounded(Stream src, Stream dst, ref long totalExtractedBytes, CancellationToken ct)
-    {
-        var buffer = new byte[16 * 1024];
-        int read;
-        while ((read = src.Read(buffer, 0, buffer.Length)) > 0)
-        {
-            ct.ThrowIfCancellationRequested();
-            totalExtractedBytes += read;
-            if (totalExtractedBytes > MaxExtractedPackageBytes)
-            {
-                throw new InvalidOperationException($"Package uncompressed size exceeds maximum allowed {MaxExtractedPackageBytes} bytes.");
-            }
-            dst.Write(buffer, 0, read);
-        }
-    }
+    private sealed class PackageSizeLimitExceededException(string message) : Exception(message);
 
     private sealed class BoundedWriteStream(Stream inner, long maxBytes) : Stream
     {
@@ -2142,7 +2292,7 @@ public sealed partial class NuGetPackageResolver : INuGetPackageResolver
             _written += count;
             if (_written > maxBytes)
             {
-                throw new InvalidOperationException($"Package download exceeds maximum allowed {maxBytes} bytes.");
+                throw new PackageSizeLimitExceededException($"Package download exceeds maximum allowed {maxBytes} bytes.");
             }
             inner.Write(buffer, offset, count);
         }
@@ -2152,7 +2302,7 @@ public sealed partial class NuGetPackageResolver : INuGetPackageResolver
             _written += count;
             if (_written > maxBytes)
             {
-                throw new InvalidOperationException($"Package download exceeds maximum allowed {maxBytes} bytes.");
+                throw new PackageSizeLimitExceededException($"Package download exceeds maximum allowed {maxBytes} bytes.");
             }
             return inner.WriteAsync(buffer, offset, count, cancellationToken);
         }
@@ -2162,7 +2312,7 @@ public sealed partial class NuGetPackageResolver : INuGetPackageResolver
             _written += buffer.Length;
             if (_written > maxBytes)
             {
-                throw new InvalidOperationException($"Package download exceeds maximum allowed {maxBytes} bytes.");
+                throw new PackageSizeLimitExceededException($"Package download exceeds maximum allowed {maxBytes} bytes.");
             }
             return inner.WriteAsync(buffer, cancellationToken);
         }
@@ -2219,7 +2369,7 @@ public sealed partial class NuGetPackageResolver : INuGetPackageResolver
             }
 
             directDeps = selectedGroup.Packages
-                .Where(p => !ShouldSkipDependency(p.Id, primaryPackageId))
+                .Where(p => !ShouldSkipDependency(p.Id, primaryPackageId, targetFramework))
                 .ToList();
         }
         catch
@@ -2281,7 +2431,7 @@ public sealed partial class NuGetPackageResolver : INuGetPackageResolver
                         depDir = extracted.PackageDirectory;
                     }
 
-                    var (dlls, _, _) = SelectTargetFrameworkAssemblies(depDir, targetFramework, allowFallbackToHighest: true);
+                    var (dlls, _, _) = SelectTargetFrameworkAssemblies(depDir, targetFramework, allowFallbackToHighest: allowTfmFallback);
                     if (dlls.Count > 0)
                     {
                         resolvedAssembliesByDepIndex[item.index] = dlls;
@@ -2332,7 +2482,7 @@ public sealed partial class NuGetPackageResolver : INuGetPackageResolver
         if (cachedVersions.Count > 0)
         {
             var matchingCached = range != null
-                ? cachedVersions.Where(v => range.Satisfies(v)).ToList()
+                ? cachedVersions.Where(v => SatisfiesVersionRange(range, v)).ToList()
                 : cachedVersions;
 
             if (matchingCached.Count > 0)
@@ -2357,17 +2507,10 @@ public sealed partial class NuGetPackageResolver : INuGetPackageResolver
 
         if (offlineOnly)
         {
-            if (wsDepVer != null && (range == null || range.Satisfies(wsDepVer)))
-            {
-                return wsDepVer;
-            }
-            var fallbackMatches = range != null
-                ? cachedVersions.Where(v => range.Satisfies(v)).ToList()
-                : cachedVersions;
-            return fallbackMatches.Count > 0 ? SelectBestVersion(fallbackMatches) : null;
+            return null;
         }
 
-        if (wsDepVer != null && (range == null || range.Satisfies(wsDepVer)))
+        if (wsDepVer != null && (range == null || SatisfiesVersionRange(range, wsDepVer)))
         {
             return wsDepVer;
         }
@@ -2421,7 +2564,7 @@ public sealed partial class NuGetPackageResolver : INuGetPackageResolver
         }
 
         var matching = range != null
-            ? candidates.Where(v => range.Satisfies(v)).ToList()
+            ? candidates.Where(v => SatisfiesVersionRange(range, v)).ToList()
             : candidates;
 
         if (matching.Count == 0)
@@ -2448,7 +2591,7 @@ public sealed partial class NuGetPackageResolver : INuGetPackageResolver
         return SelectBestVersion(matching);
     }
 
-    private static bool ShouldSkipDependency(string dependencyId, string primaryPackageId)
+    internal static bool ShouldSkipDependency(string dependencyId, string primaryPackageId, NuGetFramework? targetFramework = null)
     {
         if (!IsValidPackageId(dependencyId))
         {
@@ -2473,6 +2616,25 @@ public sealed partial class NuGetPackageResolver : INuGetPackageResolver
             }
         }
 
+        if (dependencyId.StartsWith("System.", StringComparison.OrdinalIgnoreCase))
+        {
+            if (s_legacySystemFacadeIds.Contains(dependencyId))
+            {
+                return true;
+            }
+
+            if (targetFramework == null ||
+                string.Equals(targetFramework.Framework, FrameworkConstants.FrameworkIdentifiers.NetCoreApp, StringComparison.OrdinalIgnoreCase))
+            {
+                var runtimeDir = RuntimeEnvironment.GetRuntimeDirectory();
+                if (!string.IsNullOrWhiteSpace(runtimeDir) &&
+                    File.Exists(Path.Combine(runtimeDir, dependencyId + ".dll")))
+                {
+                    return true;
+                }
+            }
+        }
+
         return false;
     }
 
@@ -2493,7 +2655,7 @@ public sealed partial class NuGetPackageResolver : INuGetPackageResolver
 
         if (snapshot != null)
         {
-            var preferredProject = snapshot.GetPreferredProject(targetFramework: explicitFramework);
+            var preferredProject = snapshot.GetPreferredProject();
             if (preferredProject != null)
             {
                 var nameOpen = preferredProject.Name.LastIndexOf('(');
@@ -2590,7 +2752,22 @@ public sealed partial class NuGetPackageResolver : INuGetPackageResolver
             var libExact = SelectFromFolderGroup(libDir, preferredFramework, allowFallbackToHighest: false);
             if (libExact.SelectedTfm != null)
             {
-                return (libExact.Assemblies, libExact.SelectedTfm, false);
+                if (libExact.Assemblies.Count > 0)
+                {
+                    return (libExact.Assemblies, libExact.SelectedTfm, false);
+                }
+
+                // lib/<tfm>/_._ suppresses lower lib/ TFMs; check compatible ref/<tfm>/ before giving up
+                if (refDir != null)
+                {
+                    var refSuppressed = SelectFromFolderGroup(refDir, preferredFramework, allowFallbackToHighest: false);
+                    if (refSuppressed.SelectedTfm != null && refSuppressed.Assemblies.Count > 0)
+                    {
+                        return (refSuppressed.Assemblies, refSuppressed.SelectedTfm, true);
+                    }
+                }
+
+                return ([], libExact.SelectedTfm, false);
             }
         }
 
@@ -2808,6 +2985,7 @@ public sealed partial class NuGetPackageResolver : INuGetPackageResolver
                     {
                         normalizedRel = normalizedRel[2..];
                     }
+                    normalizedRel = normalizedRel.TrimStart(Path.DirectorySeparatorChar);
 
                     if (!string.IsNullOrWhiteSpace(normalizedRel) && !Path.IsPathRooted(normalizedRel))
                     {
@@ -2968,6 +3146,10 @@ public sealed partial class NuGetPackageResolver : INuGetPackageResolver
             var desc = !string.IsNullOrWhiteSpace(meta.Description) ? meta.Description.Trim() : meta.Summary?.Trim();
             return (meta.Identity.Id, desc, meta.ProjectUrl?.ToString());
         }
+        catch (OperationCanceledException) when (ct.IsCancellationRequested)
+        {
+            throw;
+        }
         catch
         {
             return (null, null, null);
@@ -2983,13 +3165,15 @@ public sealed partial class NuGetPackageResolver : INuGetPackageResolver
         string? projectUrl,
         CancellationToken ct)
     {
+        string? tmpReadme = null;
+        string? tmpMeta = null;
         try
         {
             Directory.CreateDirectory(packagesRoot);
             using var fileLock = await AcquireFileLockAsync(lockPath, TimeSpan.FromSeconds(1), ct);
             Directory.CreateDirectory(csnavPkgDir);
 
-            var tmpReadme = Path.Combine(csnavPkgDir, $"readme.{Guid.NewGuid():N}.tmp");
+            tmpReadme = Path.Combine(csnavPkgDir, $"readme.{Guid.NewGuid():N}.tmp");
             await File.WriteAllTextAsync(tmpReadme, content, ct);
             File.Move(tmpReadme, Path.Combine(csnavPkgDir, "readme.md"), overwrite: true);
 
@@ -2998,13 +3182,37 @@ public sealed partial class NuGetPackageResolver : INuGetPackageResolver
                 ["packageId"] = canonicalId,
                 ["projectUrl"] = projectUrl
             };
-            var tmpMeta = Path.Combine(csnavPkgDir, $"readme.meta.{Guid.NewGuid():N}.tmp");
+            tmpMeta = Path.Combine(csnavPkgDir, $"readme.meta.{Guid.NewGuid():N}.tmp");
             await File.WriteAllTextAsync(tmpMeta, JsonSerializer.Serialize(metaObj), ct);
             File.Move(tmpMeta, Path.Combine(csnavPkgDir, "readme.meta.json"), overwrite: true);
         }
         catch
         {
             // Best effort caching; deliberately does NOT create .complete
+        }
+        finally
+        {
+            TryDeleteTempFile(tmpReadme);
+            TryDeleteTempFile(tmpMeta);
+        }
+    }
+
+    private static void TryDeleteTempFile(string? path)
+    {
+        if (string.IsNullOrWhiteSpace(path))
+        {
+            return;
+        }
+
+        try
+        {
+            if (File.Exists(path))
+            {
+                File.Delete(path);
+            }
+        }
+        catch
+        {
         }
     }
 
@@ -3092,7 +3300,7 @@ public sealed partial class NuGetPackageResolver : INuGetPackageResolver
                     bufferSize: 1,
                     FileOptions.None);
             }
-            catch (UnauthorizedAccessException ex)
+            catch (Exception ex) when (ex is DirectoryNotFoundException or PathTooLongException or UnauthorizedAccessException)
             {
                 throw new NavException(
                     "NUGET_SOURCE_UNAVAILABLE",
@@ -3115,4 +3323,7 @@ public sealed partial class NuGetPackageResolver : INuGetPackageResolver
 
     [GeneratedRegex("^[A-Za-z0-9_.-]+$", RegexOptions.CultureInvariant)]
     private static partial Regex PackageIdRegex();
+
+    [GeneratedRegex(@"(?<scheme>https?://)(?:[^@\s/]+@)?(?<host>[^/?#\s]+)(?<path>[^?\s#]*)(?:\?[^\s#]*)?", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant)]
+    private static partial Regex UrlWithCredentialsOrQueryRegex();
 }

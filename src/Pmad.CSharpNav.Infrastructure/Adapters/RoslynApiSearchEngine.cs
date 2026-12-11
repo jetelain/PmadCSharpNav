@@ -18,7 +18,10 @@ namespace Pmad.CSharpNav.Infrastructure.Adapters;
 /// </summary>
 public sealed class RoslynApiSearchEngine : IApiSearchEngine
 {
+    private const int MaxCachedAssemblies = 256;
     private readonly ConcurrentDictionary<string, List<ApiDefinition>> _assemblyCache = new(StringComparer.OrdinalIgnoreCase);
+    private readonly ConcurrentQueue<string> _assemblyCacheOrder = new();
+    private readonly ConcurrentDictionary<string, Lazy<Task<List<ApiDefinition>>>> _inFlightScans = new(StringComparer.OrdinalIgnoreCase);
     private readonly string _cacheDirectory;
     private volatile string _indexState = "ready";
 
@@ -194,7 +197,6 @@ public sealed class RoslynApiSearchEngine : IApiSearchEngine
         ApiSearchCriteria criteria,
         CancellationToken ct = default)
     {
-        var context = AdHocPackageCompilationFactory.Create(package);
         var cleanAssemblyFilter = NormalizeAssemblyName(criteria.Assembly);
         var effectiveCriteria = cleanAssemblyFilter != criteria.Assembly
             ? criteria with { Assembly = cleanAssemblyFilter }
@@ -203,41 +205,92 @@ public sealed class RoslynApiSearchEngine : IApiSearchEngine
         var (activePatterns, patternRegexes) = BuildActivePatterns(effectiveCriteria);
         var results = new List<ApiDefinition>();
 
-        var referencesToScan = new List<(string Path, MetadataReference Reference)>(context.PrimaryReferences);
-        var isMetapackage = context.PrimaryReferences.Count == 0;
+        var candidatePaths = new List<string>();
+        var seenCandidatePaths = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        var primaryNames = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+
+        foreach (var path in package.AssemblyPaths)
+        {
+            if (seenCandidatePaths.Add(path))
+            {
+                candidatePaths.Add(path);
+                primaryNames.Add(Path.GetFileNameWithoutExtension(path));
+            }
+        }
+
+        var isMetapackage = candidatePaths.Count == 0;
         var companionPrefix = package.PackageId + ".";
 
-        foreach (var dep in context.DependencyReferences)
+        if (package.DependencyAssemblyPaths != null)
         {
-            var fileBaseName = Path.GetFileNameWithoutExtension(dep.Path);
-            var isCompanion = fileBaseName.StartsWith(companionPrefix, StringComparison.OrdinalIgnoreCase);
-            var matchesExplicitAssembly = !string.IsNullOrWhiteSpace(cleanAssemblyFilter) &&
-                string.Equals(fileBaseName, cleanAssemblyFilter, StringComparison.OrdinalIgnoreCase);
-
-            if (isMetapackage || isCompanion || matchesExplicitAssembly)
+            foreach (var depPath in package.DependencyAssemblyPaths)
             {
-                referencesToScan.Add(dep);
+                var fileBaseName = Path.GetFileNameWithoutExtension(depPath);
+                if (primaryNames.Contains(fileBaseName))
+                {
+                    continue;
+                }
+
+                var isCompanion = fileBaseName.StartsWith(companionPrefix, StringComparison.OrdinalIgnoreCase);
+                var matchesExplicitAssembly = !string.IsNullOrWhiteSpace(cleanAssemblyFilter) &&
+                    string.Equals(fileBaseName, cleanAssemblyFilter, StringComparison.OrdinalIgnoreCase);
+
+                if ((isMetapackage || isCompanion || matchesExplicitAssembly) && seenCandidatePaths.Add(depPath))
+                {
+                    candidatePaths.Add(depPath);
+                }
             }
         }
 
         var seenCacheKeys = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        PackageCompilationContext? lazyCompilationContext = null;
 
-        foreach (var (dllPath, reference) in referencesToScan)
+        PackageCompilationContext GetOrCreateCompilationContext()
+        {
+            return lazyCompilationContext ??= AdHocPackageCompilationFactory.Create(package, ct);
+        }
+
+        foreach (var dllPath in candidatePaths)
         {
             ct.ThrowIfCancellationRequested();
 
-            if (context.Compilation.GetAssemblyOrModuleSymbol(reference) is not IAssemblySymbol asmSymbol)
+            var (asmName, identity, mvid) = ReadAssemblyMetadata(dllPath);
+            if (string.IsNullOrWhiteSpace(asmName))
             {
                 continue;
             }
 
             if (!string.IsNullOrWhiteSpace(cleanAssemblyFilter) &&
-                !string.Equals(asmSymbol.Name, cleanAssemblyFilter, StringComparison.OrdinalIgnoreCase))
+                !string.Equals(asmName, cleanAssemblyFilter, StringComparison.OrdinalIgnoreCase))
             {
                 continue;
             }
 
-            var definitions = await GetOrScanPackageAssemblyAsync(asmSymbol, dllPath, seenCacheKeys, ct);
+            var hasXml = RoslynSolutionWorkspace.HasXmlDocumentation(dllPath);
+            var cacheKey = $"{identity}|{mvid:N}|xml={(hasXml ? 1 : 0)}";
+            if (!seenCacheKeys.Add(cacheKey))
+            {
+                continue;
+            }
+
+            var definitions = await GetOrScanAssemblyAsync(
+                cacheKey,
+                asmName,
+                mvid,
+                dllPath,
+                () =>
+                {
+                    var ctx = GetOrCreateCompilationContext();
+                    var matchRef = ctx.PrimaryReferences
+                        .Concat(ctx.DependencyReferences)
+                        .FirstOrDefault(r => string.Equals(r.Path, dllPath, StringComparison.OrdinalIgnoreCase))
+                        .Reference;
+                    return matchRef != null
+                        ? ctx.Compilation.GetAssemblyOrModuleSymbol(matchRef) as IAssemblySymbol
+                        : null;
+                },
+                ct);
+
             foreach (var api in definitions)
             {
                 if (MatchesCriteria(api, effectiveCriteria, activePatterns, patternRegexes) &&
@@ -251,54 +304,131 @@ public sealed class RoslynApiSearchEngine : IApiSearchEngine
         return DeduplicateAndRank(results, activePatterns);
     }
 
-    private async Task<List<ApiDefinition>> GetOrScanPackageAssemblyAsync(
-        IAssemblySymbol asmSymbol,
-        string dllPath,
-        HashSet<string> seenCacheKeys,
+    private void CacheDefinitions(string cacheKey, List<ApiDefinition> definitions)
+    {
+        if (_assemblyCache.TryAdd(cacheKey, definitions))
+        {
+            _assemblyCacheOrder.Enqueue(cacheKey);
+            while (_assemblyCache.Count > MaxCachedAssemblies && _assemblyCacheOrder.TryDequeue(out var oldest))
+            {
+                _assemblyCache.TryRemove(oldest, out _);
+            }
+        }
+        else
+        {
+            _assemblyCache[cacheKey] = definitions;
+        }
+    }
+
+    private async Task<List<ApiDefinition>> GetOrScanAssemblyAsync(
+        string cacheKey,
+        string asmName,
+        Guid mvid,
+        string? dllPath,
+        Func<IAssemblySymbol?> resolveAssemblySymbol,
         CancellationToken ct)
     {
-        var mvid = ReadAssemblyMvid(dllPath);
-        var hasXml = RoslynSolutionWorkspace.HasXmlDocumentation(dllPath);
-        var cacheKey = $"{asmSymbol.Identity}|{mvid:N}|xml={(hasXml ? 1 : 0)}";
-
-        if (!seenCacheKeys.Add(cacheKey))
-        {
-            return [];
-        }
-
-        if (_assemblyCache.TryGetValue(cacheKey, out var cached))
+        var canCache = mvid != Guid.Empty;
+        if (canCache && _assemblyCache.TryGetValue(cacheKey, out var cached))
         {
             return cached;
         }
 
         var hashBytes = System.Security.Cryptography.SHA256.HashData(System.Text.Encoding.UTF8.GetBytes(cacheKey));
         var hash = Convert.ToHexString(hashBytes)[..16].ToLowerInvariant();
-        var cacheFile = Path.Combine(_cacheDirectory, $"{SanitizeFileName(asmSymbol.Name)}_v5_{hash}.json");
+        var cacheFile = Path.Combine(_cacheDirectory, $"{SanitizeFileName(asmName)}_v5_{hash}.json");
 
-        if (File.Exists(cacheFile))
+        if (!canCache)
         {
-            try
-            {
-                var diskJson = await File.ReadAllTextAsync(cacheFile, ct);
-                var diskDefinitions = JsonSerializer.Deserialize<List<ApiDefinition>>(diskJson);
-                if (diskDefinitions != null)
-                {
-                    _assemblyCache[cacheKey] = diskDefinitions;
-                    return diskDefinitions;
-                }
-            }
-            catch
-            {
-                // Fallback to scanning if disk cache is corrupted
-            }
+            var uncachedSymbol = resolveAssemblySymbol();
+            return uncachedSymbol != null ? ScanAssemblyPublicApis(uncachedSymbol, dllPath) : [];
         }
 
-        var scanned = ScanAssemblyPublicApis(asmSymbol);
-        _assemblyCache[cacheKey] = scanned;
+        var lazyTask = _inFlightScans.GetOrAdd(
+            cacheKey,
+            _ => new Lazy<Task<List<ApiDefinition>>>(async () =>
+            {
+                if (_assemblyCache.TryGetValue(cacheKey, out var memHit))
+                {
+                    return memHit;
+                }
 
-        await PersistAssemblyCacheAsync(cacheFile, scanned, ct);
+                if (File.Exists(cacheFile))
+                {
+                    try
+                    {
+                        var diskJson = await File.ReadAllTextAsync(cacheFile, ct);
+                        var diskDefinitions = JsonSerializer.Deserialize<List<ApiDefinition>>(diskJson);
+                        if (diskDefinitions != null)
+                        {
+                            CacheDefinitions(cacheKey, diskDefinitions);
+                            return diskDefinitions;
+                        }
+                    }
+                    catch (OperationCanceledException) when (ct.IsCancellationRequested)
+                    {
+                        throw;
+                    }
+                    catch
+                    {
+                        // Fallback to scanning if disk cache is corrupted
+                    }
+                }
 
-        return scanned;
+                var asmSymbol = resolveAssemblySymbol();
+                if (asmSymbol == null)
+                {
+                    return [];
+                }
+
+                var scanned = ScanAssemblyPublicApis(asmSymbol, dllPath);
+                CacheDefinitions(cacheKey, scanned);
+                await PersistAssemblyCacheAsync(cacheFile, scanned, ct);
+                return scanned;
+            }, LazyThreadSafetyMode.ExecutionAndPublication));
+
+        try
+        {
+            return await lazyTask.Value.WaitAsync(ct);
+        }
+        finally
+        {
+            _inFlightScans.TryRemove(new KeyValuePair<string, Lazy<Task<List<ApiDefinition>>>>(cacheKey, lazyTask));
+        }
+    }
+
+    private static (string AssemblyName, string Identity, Guid Mvid) ReadAssemblyMetadata(string dllPath)
+    {
+        try
+        {
+            if (!File.Exists(dllPath))
+            {
+                return (string.Empty, string.Empty, Guid.Empty);
+            }
+
+            using var stream = File.OpenRead(dllPath);
+            using var peReader = new PEReader(stream);
+            if (!peReader.HasMetadata)
+            {
+                return (string.Empty, string.Empty, Guid.Empty);
+            }
+
+            var reader = peReader.GetMetadataReader();
+            var moduleDef = reader.GetModuleDefinition();
+            var mvid = reader.GetGuid(moduleDef.Mvid);
+            if (reader.IsAssembly)
+            {
+                var asmName = reader.GetAssemblyDefinition().GetAssemblyName();
+                return (asmName.Name ?? Path.GetFileNameWithoutExtension(dllPath), asmName.FullName, mvid);
+            }
+
+            var fallbackName = Path.GetFileNameWithoutExtension(dllPath);
+            return (fallbackName, fallbackName, mvid);
+        }
+        catch
+        {
+            return (string.Empty, string.Empty, Guid.Empty);
+        }
     }
 
     private async Task PersistAssemblyCacheAsync(string cacheFile, List<ApiDefinition> scanned, CancellationToken ct)
@@ -435,54 +565,24 @@ public sealed class RoslynApiSearchEngine : IApiSearchEngine
             }
 
             var asmName = asmSymbol.Name;
-            if (!seenAssemblies.Add(asmName))
+            var dllPath = peRef.FilePath;
+            var mvid = !string.IsNullOrWhiteSpace(dllPath) ? ReadAssemblyMvid(dllPath) : Guid.Empty;
+            var hasXml = !string.IsNullOrWhiteSpace(dllPath) && RoslynSolutionWorkspace.HasXmlDocumentation(dllPath);
+            var cacheKey = $"{asmSymbol.Identity.GetDisplayName()}|{mvid:N}|xml={(hasXml ? 1 : 0)}";
+
+            if (!seenAssemblies.Add(cacheKey))
             {
                 continue;
             }
 
-            var mvid = asmSymbol.Identity.ToString();
-            var hashBytes = System.Security.Cryptography.SHA256.HashData(System.Text.Encoding.UTF8.GetBytes(mvid));
-            var hash = Convert.ToHexString(hashBytes)[..16].ToLowerInvariant();
-            var cacheFile = Path.Combine(_cacheDirectory, $"{SanitizeFileName(asmName)}_v4_{hash}.json");
-
-            if (_assemblyCache.TryGetValue(asmName, out var cached))
-            {
-                allExternal.AddRange(cached);
-                continue;
-            }
-
-            // Try reading disk cache
-            if (File.Exists(cacheFile))
-            {
-                try
-                {
-                    var diskJson = await File.ReadAllTextAsync(cacheFile, ct);
-                    var diskDefinitions = JsonSerializer.Deserialize<List<ApiDefinition>>(diskJson);
-                    if (diskDefinitions != null)
-                    {
-                        _assemblyCache[asmName] = diskDefinitions;
-                        allExternal.AddRange(diskDefinitions);
-                        continue;
-                    }
-                }
-                catch
-                {
-                    // Fallback to scanning if disk cache is corrupted
-                }
-            }
-
-            // Scan public types in assembly namespace
-            var scanned = ScanAssemblyPublicApis(asmSymbol);
-            _assemblyCache[asmName] = scanned;
-            allExternal.AddRange(scanned);
-
-            await PersistAssemblyCacheAsync(cacheFile, scanned, ct);
+            var defs = await GetOrScanAssemblyAsync(cacheKey, asmName, mvid, dllPath, () => asmSymbol, ct);
+            allExternal.AddRange(defs);
         }
 
         return allExternal;
     }
 
-    private static List<ApiDefinition> ScanAssemblyPublicApis(IAssemblySymbol assembly)
+    private static List<ApiDefinition> ScanAssemblyPublicApis(IAssemblySymbol assembly, string? dllPath = null)
     {
         var list = new List<ApiDefinition>();
         var stack = new Stack<INamespaceSymbol>();
@@ -502,7 +602,68 @@ public sealed class RoslynApiSearchEngine : IApiSearchEngine
             }
         }
 
+        if (!string.IsNullOrWhiteSpace(dllPath) && File.Exists(dllPath))
+        {
+            ScanForwardedTypes(assembly, dllPath, list);
+        }
+
         return list;
+    }
+
+    private static void ScanForwardedTypes(IAssemblySymbol assembly, string dllPath, List<ApiDefinition> list)
+    {
+        try
+        {
+            using var stream = File.OpenRead(dllPath);
+            using var peReader = new PEReader(stream);
+            if (!peReader.HasMetadata)
+            {
+                return;
+            }
+
+            var reader = peReader.GetMetadataReader();
+            if (reader.ExportedTypes.Count == 0)
+            {
+                return;
+            }
+
+            var seenIds = new HashSet<string>(
+                list.Select(d => d.SymbolId ?? $"{d.Assembly}#{d.Name}#{d.Signature}"),
+                StringComparer.Ordinal);
+
+            foreach (var handle in reader.ExportedTypes)
+            {
+                var exported = reader.GetExportedType(handle);
+                if (!exported.Implementation.IsNil && exported.Implementation.Kind == HandleKind.ExportedType)
+                {
+                    continue;
+                }
+
+                var name = reader.GetString(exported.Name);
+                var ns = reader.GetString(exported.Namespace);
+                var fullName = string.IsNullOrEmpty(ns) ? name : $"{ns}.{name}";
+                var forwarded = assembly.ResolveForwardedType(fullName);
+                if (forwarded == null || forwarded.DeclaredAccessibility != Microsoft.CodeAnalysis.Accessibility.Public)
+                {
+                    continue;
+                }
+
+                var temp = new List<ApiDefinition>();
+                ScanType(forwarded, assembly.Name, temp);
+                foreach (var item in temp)
+                {
+                    var key = item.SymbolId ?? $"{item.Assembly}#{item.Name}#{item.Signature}";
+                    if (seenIds.Add(key))
+                    {
+                        list.Add(item);
+                    }
+                }
+            }
+        }
+        catch
+        {
+            // Ignore malformed PE/metadata during forwarded type inspection
+        }
     }
 
     private static void ScanType(INamedTypeSymbol type, string assemblyName, List<ApiDefinition> list)
@@ -1148,10 +1309,11 @@ public sealed class RoslynApiSearchEngine : IApiSearchEngine
             }
         }
 
-        if (!string.IsNullOrWhiteSpace(criteria.Assembly))
+        var cleanAssembly = NormalizeAssemblyName(criteria.Assembly);
+        if (!string.IsNullOrWhiteSpace(cleanAssembly))
         {
             var asm = symbol.ContainingAssembly?.Name;
-            if (!string.Equals(asm, criteria.Assembly, StringComparison.OrdinalIgnoreCase))
+            if (!string.Equals(asm, cleanAssembly, StringComparison.OrdinalIgnoreCase))
             {
                 return false;
             }

@@ -1,3 +1,4 @@
+using System.Collections.Immutable;
 using System.Reflection.PortableExecutable;
 using System.Runtime.InteropServices;
 using Microsoft.CodeAnalysis;
@@ -19,16 +20,15 @@ internal sealed record PackageCompilationContext(
 internal static class AdHocPackageCompilationFactory
 {
     private static readonly Lazy<List<MetadataReference>> s_runtimeReferences = new(LoadRuntimeReferences);
-
-    public static CSharpCompilation CreateRuntimeOnly()
-    {
-        return CSharpCompilation.Create(
+    private static readonly Lazy<CSharpCompilation> s_runtimeCompilation = new(() =>
+        CSharpCompilation.Create(
             assemblyName: "RuntimeInspection",
             references: s_runtimeReferences.Value,
-            options: new CSharpCompilationOptions(OutputKind.DynamicallyLinkedLibrary));
-    }
+            options: new CSharpCompilationOptions(OutputKind.DynamicallyLinkedLibrary)));
 
-    public static PackageCompilationContext Create(ResolvedNuGetPackage package)
+    public static CSharpCompilation CreateRuntimeOnly() => s_runtimeCompilation.Value;
+
+    public static PackageCompilationContext Create(ResolvedNuGetPackage package, CancellationToken ct = default)
     {
         var runtimeRefs = s_runtimeReferences.Value;
         var primaryRefs = new List<(string Path, MetadataReference Reference)>();
@@ -38,6 +38,7 @@ internal static class AdHocPackageCompilationFactory
 
         foreach (var dllPath in package.AssemblyPaths)
         {
+            ct.ThrowIfCancellationRequested();
             if (seenPaths.Add(dllPath) && TryLoadInMemoryReference(dllPath) is { } peRef)
             {
                 primaryRefs.Add((dllPath, peRef));
@@ -49,6 +50,7 @@ internal static class AdHocPackageCompilationFactory
         {
             foreach (var dllPath in package.DependencyAssemblyPaths)
             {
+                ct.ThrowIfCancellationRequested();
                 var asmName = Path.GetFileNameWithoutExtension(dllPath);
                 if (packageAssemblyNames.Contains(asmName))
                 {
@@ -105,7 +107,7 @@ internal static class AdHocPackageCompilationFactory
             }
 
             var docProvider = RoslynSolutionWorkspace.GetDocumentationProvider(dllPath, inMemory: true);
-            return MetadataReference.CreateFromImage(bytes, filePath: dllPath, documentation: docProvider);
+            return MetadataReference.CreateFromImage(ImmutableCollectionsMarshal.AsImmutableArray(bytes), filePath: dllPath, documentation: docProvider);
         }
         catch (Exception ex) when (ex is BadImageFormatException or IOException or UnauthorizedAccessException)
         {

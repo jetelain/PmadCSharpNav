@@ -1,11 +1,13 @@
 using System.CommandLine;
 using AwesomeAssertions;
+using Pmad.CSharpNav.Cli.Client;
 using Pmad.CSharpNav.Cli.Commands;
 using Pmad.CSharpNav.Cli.Formatting;
 using Pmad.CSharpNav.Contracts;
 
 namespace Pmad.CSharpNav.IntegrationTests;
 
+[Collection("EnvironmentSensitive")]
 public sealed class OutputFormatterTests
 {
     [Fact]
@@ -601,5 +603,51 @@ public sealed class OutputFormatterTests
             PackageVersionSource: "cache-latest"), "markdown", useColor: true);
         coloredSearch.Should().Contain("`--package Bogus@<version>`");
         coloredSearch.Should().NotContain("()");
+    }
+
+    [Fact]
+    public async Task WriteErrors_EmitStructuredJsonInJsonMode_AndFormattedErrorsInTextMode()
+    {
+        var originalOut = Console.Out;
+        var originalErr = Console.Error;
+        try
+        {
+            using var outWriter = new StringWriter();
+            using var errWriter = new StringWriter();
+            Console.SetOut(outWriter);
+            Console.SetError(errWriter);
+
+            var clientEx = new NavClientException(
+                "TYPE_NOT_FOUND",
+                "Missing type.",
+                hint: "Run dotnet restore",
+                workspaceRestored: false,
+                nuGetPackagesPath: "/cache/nuget");
+
+            await OutputFormatter.WriteNavClientErrorAsync(clientEx, "json", ColorTheme.None);
+            var jsonLine = outWriter.ToString().Trim();
+            var parsed = NavJsonSerializer.Deserialize<ErrorResponse>(jsonLine);
+            parsed.Should().NotBeNull();
+            parsed!.Code.Should().Be("TYPE_NOT_FOUND");
+            parsed.Hint.Should().Be("Run dotnet restore");
+            parsed.WorkspaceRestored.Should().BeFalse();
+            parsed.NuGetPackagesPath.Should().Be("/cache/nuget");
+
+            await OutputFormatter.WriteExceptionErrorAsync(new FileNotFoundException("No solution"), "json", ColorTheme.None);
+            var allJsonLines = outWriter.ToString().Split(Environment.NewLine, StringSplitOptions.RemoveEmptyEntries);
+            NavJsonSerializer.Deserialize<ErrorResponse>(allJsonLines[^1])!.Code.Should().Be("SOLUTION_NOT_FOUND");
+
+            await OutputFormatter.WriteNavClientErrorAsync(clientEx, "text", ColorTheme.None);
+            await OutputFormatter.WriteLocalErrorAsync("CUSTOM_ERR", "Something failed", "markdown", ColorTheme.None);
+            var errText = errWriter.ToString();
+            errText.Should().Contain("Error [TYPE_NOT_FOUND]: Missing type.");
+            errText.Should().Contain("Hint: Run dotnet restore");
+            errText.Should().Contain("Error [CUSTOM_ERR]: Something failed");
+        }
+        finally
+        {
+            Console.SetOut(originalOut);
+            Console.SetError(originalErr);
+        }
     }
 }

@@ -111,7 +111,7 @@ public static class DecompileCommand
             }
             catch (Exception ex)
             {
-                await Console.Error.WriteLineAsync($"{theme.Error("Error:")} {ex.Message}");
+                await OutputFormatter.WriteExceptionErrorAsync(ex, format, theme);
                 return 1;
             }
         });

@@ -59,7 +59,15 @@ public static class PackageCommand
 
             try
             {
-                var solutionPath = NavDaemonClient.ResolveSolutionPath(specifiedSolution, allowStandalone: true);
+                var candidatePath = NavDaemonClient.ResolveSolutionPath(specifiedSolution, allowStandalone: true);
+                var solutionPath = candidatePath;
+                if (string.IsNullOrWhiteSpace(specifiedSolution) &&
+                    !NavDiscovery.IsStandalone(candidatePath) &&
+                    await client.GetRunningDiscoveryAsync(candidatePath, ct) == null)
+                {
+                    solutionPath = NavConstants.StandaloneSolutionSentinel;
+                }
+
                 var req = new PackageSearchRequest(
                     Query: query,
                     Prerelease: prerelease,
@@ -83,7 +91,7 @@ public static class PackageCommand
             }
             catch (Exception ex)
             {
-                await Console.Error.WriteLineAsync($"{theme.Error("Error:")} {ex.Message}");
+                await OutputFormatter.WriteExceptionErrorAsync(ex, format, theme);
                 return 1;
             }
         });
@@ -136,7 +144,7 @@ public static class PackageCommand
             }
             catch (Exception ex)
             {
-                await Console.Error.WriteLineAsync($"{theme.Error("Error:")} {ex.Message}");
+                await OutputFormatter.WriteExceptionErrorAsync(ex, format, theme);
                 return 1;
             }
         });
@@ -181,10 +189,12 @@ public static class PackageCommand
         long reclaimedBytes = 0;
         int skippedFiles = 0;
 
-        foreach (var entryDir in Directory.GetDirectories(packagesDir))
+        var rootDirs = TryGetDirectories(packagesDir, out var rootDirEnumSkipped);
+        foreach (var entryDir in rootDirs)
         {
             var dirName = Path.GetFileName(entryDir);
-            if (dirName.Contains(".staging.", StringComparison.OrdinalIgnoreCase))
+            if (dirName.Contains(".staging.", StringComparison.OrdinalIgnoreCase) ||
+                dirName.Contains(".trash.", StringComparison.OrdinalIgnoreCase))
             {
                 var (bytes, skipped, _) = DeleteDirectoryBestEffort(entryDir);
                 reclaimedBytes += bytes;
@@ -192,10 +202,11 @@ public static class PackageCommand
                 continue;
             }
 
-            var versionDirs = Directory.GetDirectories(entryDir);
+            var versionDirs = TryGetDirectories(entryDir, out var verEnumSkipped);
+            skippedFiles += verEnumSkipped;
             if (versionDirs.Length > 0)
             {
-                var anyVersionSkipped = false;
+                var anyVersionSkipped = verEnumSkipped > 0;
                 foreach (var verDir in versionDirs)
                 {
                     var (bytes, skipped, hadFiles) = DeleteDirectoryBestEffort(verDir);
@@ -233,7 +244,7 @@ public static class PackageCommand
                     }
                 }
             }
-            else
+            else if (verEnumSkipped == 0)
             {
                 var (bytes, skipped, hadFiles) = DeleteDirectoryBestEffort(entryDir);
                 reclaimedBytes += bytes;
@@ -245,7 +256,9 @@ public static class PackageCommand
             }
         }
 
-        var (rootBytes, rootSkipped, _) = DeleteDirectFilesBestEffort(packagesDir);
+        skippedFiles += rootDirEnumSkipped;
+
+        var (rootBytes, rootSkipped, _) = DeleteDirectFilesBestEffort(packagesDir, skipLockFiles: true);
         reclaimedBytes += rootBytes;
         skippedFiles += rootSkipped;
 
@@ -256,14 +269,53 @@ public static class PackageCommand
             SkippedFiles: skippedFiles);
     }
 
-    private static (long ReclaimedBytes, int SkippedFiles, bool HadFiles) DeleteDirectFilesBestEffort(string dirPath)
+    private static string[] TryGetDirectories(string dirPath, out int skipped)
+    {
+        skipped = 0;
+        try
+        {
+            return Directory.GetDirectories(dirPath);
+        }
+        catch (DirectoryNotFoundException)
+        {
+            return [];
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            skipped = 1;
+            return [];
+        }
+    }
+
+    private static (long ReclaimedBytes, int SkippedFiles, bool HadFiles) DeleteDirectFilesBestEffort(
+        string dirPath,
+        bool skipLockFiles = false)
     {
         long reclaimed = 0;
         int skipped = 0;
         bool hadFiles = false;
 
-        foreach (var file in Directory.GetFiles(dirPath))
+        string[] files;
+        try
         {
+            files = Directory.GetFiles(dirPath);
+        }
+        catch (DirectoryNotFoundException)
+        {
+            return (0, 0, false);
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            return (0, 1, false);
+        }
+
+        foreach (var file in files)
+        {
+            if (skipLockFiles && file.EndsWith(".lock", StringComparison.OrdinalIgnoreCase))
+            {
+                continue;
+            }
+
             hadFiles = true;
             try
             {
@@ -275,6 +327,10 @@ public static class PackageCommand
                 }
                 File.Delete(file);
                 reclaimed += len;
+            }
+            catch (FileNotFoundException)
+            {
+                // Concurrently deleted
             }
             catch (IOException)
             {
@@ -300,13 +356,15 @@ public static class PackageCommand
         int skipped = 0;
         bool hadFiles = false;
 
-        foreach (var subDir in Directory.GetDirectories(dirPath))
+        var subDirs = TryGetDirectories(dirPath, out var enumSkipped);
+        foreach (var subDir in subDirs)
         {
             var (subBytes, subSkipped, subHadFiles) = DeleteDirectoryBestEffort(subDir);
             reclaimed += subBytes;
             skipped += subSkipped;
             hadFiles |= subHadFiles;
         }
+        skipped += enumSkipped;
 
         var (fileBytes, fileSkipped, directHadFiles) = DeleteDirectFilesBestEffort(dirPath);
         reclaimed += fileBytes;
@@ -318,6 +376,10 @@ public static class PackageCommand
             try
             {
                 Directory.Delete(dirPath, recursive: false);
+            }
+            catch (DirectoryNotFoundException)
+            {
+                // Concurrently deleted
             }
             catch (IOException)
             {

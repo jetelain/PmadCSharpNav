@@ -770,6 +770,347 @@ public sealed class NuGetPackageReviewFixTests : IDisposable
         (await nullAct.Should().ThrowAsync<NavException>()).Which.Code.Should().Be("SOLUTION_REQUIRED");
     }
 
+    [Fact]
+    public void Packaging_ShipsNuGetFrameworks_AndExcludesMicrosoftBuildFramework()
+    {
+        File.Exists(Path.Combine(AppContext.BaseDirectory, "NuGet.Frameworks.dll")).Should().BeTrue();
+        File.Exists(Path.Combine(AppContext.BaseDirectory, "Microsoft.Build.Framework.dll")).Should().BeFalse();
+    }
+
+    [Fact]
+    public async Task NuGetPackageResolver_SecurityAndEdgeCases_ReviewFixes()
+    {
+        // 1. Intra-staging Zip path traversal throws PACKAGE_CORRUPT
+        var evilNupkgPath = Path.Combine(_feedDir, "EvilTraversal.1.0.0.nupkg");
+        using (var fs = File.Create(evilNupkgPath))
+        using (var archive = new ZipArchive(fs, ZipArchiveMode.Create))
+        {
+            var nuspec = archive.CreateEntry("EvilTraversal.nuspec");
+            using (var w = new StreamWriter(nuspec.Open(), new UTF8Encoding(false)))
+            {
+                w.Write("<?xml version=\"1.0\"?><package><metadata><id>EvilTraversal</id><version>1.0.0</version><authors>T</authors><description>D</description></metadata></package>");
+            }
+            var evil = archive.CreateEntry("lib/../package.nuspec");
+            using (var w = new StreamWriter(evil.Open(), new UTF8Encoding(false)))
+            {
+                w.Write("evil");
+            }
+        }
+        Func<Task> evilAct = () => _resolver.ResolvePackageAsync("EvilTraversal@1.0.0", nugetSource: _feedDir);
+        (await evilAct.Should().ThrowAsync<NavException>()).Which.Code.Should().Be("PACKAGE_CORRUPT");
+
+        // 2. Backslash directory entries on Linux/Windows are skipped cleanly
+        var (bsDll, _) = CompileAssembly("BackslashDirPkg", "1.0.0", "namespace BackslashDirPkg { public class Sample {} }");
+        var bsNupkgPath = Path.Combine(_feedDir, "BackslashDirPkg.1.0.0.nupkg");
+        using (var fs = File.Create(bsNupkgPath))
+        using (var archive = new ZipArchive(fs, ZipArchiveMode.Create))
+        {
+            var nuspec = archive.CreateEntry("BackslashDirPkg.nuspec");
+            using (var w = new StreamWriter(nuspec.Open(), new UTF8Encoding(false)))
+            {
+                w.Write("<?xml version=\"1.0\"?><package><metadata><id>BackslashDirPkg</id><version>1.0.0</version><authors>T</authors><description>D</description></metadata></package>");
+            }
+            _ = archive.CreateEntry("lib\\net8.0\\");
+            var dllEntry = archive.CreateEntry("lib/net8.0/BackslashDirPkg.dll");
+            using var s = dllEntry.Open();
+            s.Write(bsDll, 0, bsDll.Length);
+        }
+        var bsResolved = await _resolver.ResolvePackageAsync("BackslashDirPkg@1.0.0", nugetSource: _feedDir);
+        bsResolved.AssemblyPaths.Should().ContainSingle(p => p.EndsWith("BackslashDirPkg.dll", StringComparison.OrdinalIgnoreCase));
+
+        // 3. Floating version range (12.*) matches 12.0.3 and excludes 13.0.3
+        var floatRange = NuGet.Versioning.VersionRange.Parse("12.*");
+        NuGetPackageResolver.SatisfiesVersionRange(floatRange, NuGet.Versioning.NuGetVersion.Parse("12.0.3")).Should().BeTrue();
+        NuGetPackageResolver.SatisfiesVersionRange(floatRange, NuGet.Versioning.NuGetVersion.Parse("13.0.3")).Should().BeFalse();
+
+        var (f12Dll, _) = CompileAssembly("FloatPkg", "12.0.3", "namespace FloatPkg { public class V12 {} }");
+        var (f13Dll, _) = CompileAssembly("FloatPkg", "13.0.3", "namespace FloatPkg { public class V13 {} }");
+        foreach (var (ver, dllBytes) in new[] { ("12.0.3", f12Dll), ("13.0.3", f13Dll) })
+        {
+            var dir = Path.Combine(_nugetPackagesDir, "floatpkg", ver, "lib", "net8.0");
+            Directory.CreateDirectory(dir);
+            await File.WriteAllBytesAsync(Path.Combine(dir, "FloatPkg.dll"), dllBytes);
+            await File.WriteAllTextAsync(Path.Combine(_nugetPackagesDir, "floatpkg", ver, "floatpkg.nuspec"),
+                $"<?xml version=\"1.0\"?><package><metadata><id>FloatPkg</id><version>{ver}</version><authors>T</authors><description>D</description></metadata></package>");
+        }
+        var floatProjDir = Path.Combine(_tempRoot, "float_proj");
+        Directory.CreateDirectory(floatProjDir);
+        await File.WriteAllTextAsync(Path.Combine(floatProjDir, "FloatApp.csproj"), """
+            <Project Sdk="Microsoft.NET.Sdk">
+              <PropertyGroup><TargetFramework>net8.0</TargetFramework></PropertyGroup>
+              <ItemGroup><PackageReference Include="FloatPkg" Version="12.*" /></ItemGroup>
+            </Project>
+            """);
+        var resolvedFloat = await _resolver.ResolvePackageAsync("FloatPkg", workspaceDirectory: floatProjDir);
+        resolvedFloat.Version.Should().Be("12.0.3");
+
+        // 4. RID-split lib/net8.0/_._ + ref/net8.0/RidPkg.dll resolves ref instead of PACKAGE_TFM_NOT_FOUND
+        var (ridRefDll, _) = CompileAssembly("RidPkg", "1.0.0", "namespace RidPkg { public class Client {} }");
+        var ridNupkg = BuildNupkgBytes(
+            "RidPkg",
+            "1.0.0",
+            "RID split package",
+            null,
+            null,
+            null,
+            new()
+            {
+                ["net8.0"] =
+                [
+                    ("lib/net8.0/_._", []),
+                    ("ref/net8.0/RidPkg.dll", ridRefDll)
+                ]
+            });
+        await File.WriteAllBytesAsync(Path.Combine(_feedDir, "RidPkg.1.0.0.nupkg"), ridNupkg);
+        var ridResolved = await _resolver.ResolvePackageAsync("RidPkg@1.0.0", targetFramework: "net8.0", nugetSource: _feedDir);
+        ridResolved.IsReferenceAssemblyOnly.Should().BeTrue();
+        ridResolved.AssemblyPaths.Should().ContainSingle(p => p.EndsWith("RidPkg.dll", StringComparison.OrdinalIgnoreCase));
+
+        // 5. ShouldSkipDependency keeps out-of-band System.* packages while skipping inbox/legacy facades
+        var net8Tfm = NuGetFramework.ParseFolder("net8.0");
+        NuGetPackageResolver.ShouldSkipDependency("System.ClientModel", "Azure.AI.OpenAI", net8Tfm).Should().BeFalse();
+        NuGetPackageResolver.ShouldSkipDependency("System.Reactive", "ReactiveUI", net8Tfm).Should().BeFalse();
+        NuGetPackageResolver.ShouldSkipDependency("System.Runtime", "Demo", net8Tfm).Should().BeTrue();
+        NuGetPackageResolver.ShouldSkipDependency("Microsoft.NETCore.Platforms", "Demo", net8Tfm).Should().BeTrue();
+
+        // 6. Leading-slash <readme>/docs/README.md</readme> in global NuGet cache
+        var slashReadmeDir = Path.Combine(_nugetPackagesDir, "slashreadme", "1.0.0");
+        Directory.CreateDirectory(Path.Combine(slashReadmeDir, "docs"));
+        await File.WriteAllTextAsync(Path.Combine(slashReadmeDir, "docs", "README.md"), "# Slash Readme");
+        await File.WriteAllTextAsync(Path.Combine(slashReadmeDir, "slashreadme.nuspec"), """
+            <?xml version="1.0"?><package><metadata><id>SlashReadme</id><version>1.0.0</version><authors>T</authors><description>D</description><readme>/docs/README.md</readme></metadata></package>
+            """);
+        var slashReadmeRes = await _resolver.GetPackageReadmeAsync(new PackageReadmeRequest("SlashReadme@1.0.0"));
+        slashReadmeRes.Found.Should().BeTrue();
+        slashReadmeRes.Content.Should().Contain("# Slash Readme");
+
+        // 7. All-disabled nuget.config does not silently fall back to nuget.org
+        var disabledCfgDir = Path.Combine(_tempRoot, "disabled_sources_cfg");
+        Directory.CreateDirectory(disabledCfgDir);
+        await File.WriteAllTextAsync(Path.Combine(disabledCfgDir, "nuget.config"), """
+            <?xml version="1.0" encoding="utf-8"?>
+            <configuration>
+              <packageSources>
+                <clear />
+                <add key="local" value="./feed" />
+              </packageSources>
+              <disabledPackageSources>
+                <add key="local" value="true" />
+              </disabledPackageSources>
+            </configuration>
+            """);
+        Func<Task> disabledAct = () => _resolver.SearchPackagesAsync(new PackageSearchRequest("polly", WorkingDirectory: disabledCfgDir));
+        (await disabledAct.Should().ThrowAsync<NavException>()).Which.Code.Should().Be("NUGET_SOURCE_UNAVAILABLE");
+
+        // 8. ExpandReadmeTemplateUri rejects HTTPS -> HTTP downgrade; SanitizeErrorMessage strips creds & query strings
+        NuGetPackageResolver.ExpandReadmeTemplateUri(
+            new Uri("http://cdn.example.org/{lower_id}/{lower_version}/readme"),
+            "polly",
+            "8.4.2",
+            new Uri("https://pkgs.example.org/v3/index.json")).Should().BeNull();
+        var scrubbed = NuGetPackageResolver.SanitizeErrorMessage("Failed GET https://user:secret@pkgs.example.org/feed/index.json?api-key=secret123");
+        scrubbed.Should().NotContain("user").And.NotContain("secret").And.NotContain("api-key");
+        scrubbed.Should().Contain("https://pkgs.example.org/feed/index.json");
+    }
+
+    [Fact]
+    public async Task ILSpyDecompiler_And_RoslynApiSearch_ReviewFixes()
+    {
+        var source = """
+            using System.Collections.Generic;
+
+            namespace OverloadSuite
+            {
+                public class Outer
+                {
+                    public class Inner<T>
+                    {
+                        public T? Value { get; set; }
+                    }
+                }
+
+                public class Ops
+                {
+                    public bool TryParse(string s, out int result)
+                    {
+                        result = s.Length;
+                        return true;
+                    }
+
+                    public bool TryParse(string s, out long result)
+                    {
+                        result = s.Length * 10L;
+                        return true;
+                    }
+
+                    public int Process(IEnumerable<string> items) => 111;
+                    public int Process(IEnumerable<int> items) => 222;
+
+                    public int Sum(int[] values) => 333;
+                    public int Sum(long[] values) => 444;
+
+                    public string this[int index] => "int-idx:" + index;
+                    public string this[string key] => "str-idx:" + key;
+                }
+            }
+            """;
+
+        var (opsDll, _) = CompileAssembly("OverloadSuite", "1.0.0", source);
+        var opsDir = Path.Combine(_tempRoot, "ops_pkg");
+        Directory.CreateDirectory(opsDir);
+        var opsDllPath = Path.Combine(opsDir, "OverloadSuite.dll");
+        await File.WriteAllBytesAsync(opsDllPath, opsDll);
+
+        var pkg = new ResolvedNuGetPackage("OverloadSuite", "1.0.0", "net8.0", [opsDllPath], false);
+        var decompiler = new ILSpyDecompiler();
+
+        // ref/out parameter overload
+        var outLong = await decompiler.DecompileAsync(null, new DecompileCriteria(Type: "OverloadSuite.Ops", Member: "TryParse(string, out long)", Package: pkg));
+        outLong.Should().NotBeNull();
+        outLong!.Source.Should().Contain("10L");
+
+        // Generic parameter overload
+        var genInt = await decompiler.DecompileAsync(null, new DecompileCriteria(Type: "OverloadSuite.Ops", Member: "Process(IEnumerable<int>)", Package: pkg));
+        genInt.Should().NotBeNull();
+        genInt!.Source.Should().Contain("222");
+
+        // Primitive array overload
+        var arrLong = await decompiler.DecompileAsync(null, new DecompileCriteria(Type: "OverloadSuite.Ops", Member: "Sum(long[])", Package: pkg));
+        arrLong.Should().NotBeNull();
+        arrLong!.Source.Should().Contain("444");
+
+        // Parameterized indexer this[string]
+        var strIdx = await decompiler.DecompileAsync(null, new DecompileCriteria(Type: "OverloadSuite.Ops", Member: "this[string]", Package: pkg));
+        strIdx.Should().NotBeNull();
+        strIdx!.Source.Should().Contain("str-idx:");
+
+        // Nested generic inside non-generic outer type via dot syntax
+        var nestedGen = await decompiler.DecompileAsync(null, new DecompileCriteria(Type: "OverloadSuite.Outer.Inner<T>", Package: pkg));
+        nestedGen.Should().NotBeNull();
+        nestedGen!.Source.Should().Contain("Value");
+
+        // Combined --type and --symbol extracts member rather than whole type
+        var combined = await decompiler.DecompileAsync(null, new DecompileCriteria(Type: "OverloadSuite.Ops", Symbol: "OverloadSuite.Ops.Sum(int[])", Package: pkg));
+        combined.Should().NotBeNull();
+        combined!.Member.Should().Be("Sum");
+        combined.Source.Should().Contain("333").And.NotContain("444");
+
+        // MapToImplementationAssembly only replaces the last /ref/ segment
+        var refRoot = Path.Combine(_tempRoot, "ref", "pkg", "1.0.0");
+        var libDir = Path.Combine(refRoot, "lib", "net8.0");
+        var refDir = Path.Combine(refRoot, "ref", "net8.0");
+        Directory.CreateDirectory(libDir);
+        Directory.CreateDirectory(refDir);
+        var libFile = Path.Combine(libDir, "Sample.dll");
+        var refFile = Path.Combine(refDir, "Sample.dll");
+        await File.WriteAllBytesAsync(libFile, opsDll);
+        await File.WriteAllBytesAsync(refFile, opsDll);
+        var (mappedPath, mappedRefOnly) = ILSpyDecompiler.MapToImplementationAssemblyForTesting(refFile);
+        mappedRefOnly.Should().BeFalse();
+        Path.GetFullPath(mappedPath).Should().Be(Path.GetFullPath(libFile));
+
+        // Type-forwarding facade package search returns forwarded public types
+        var targetSource = """
+            namespace ForwardedNs
+            {
+                public class ForwardedService
+                {
+                    public string Ping() => "pong";
+                }
+            }
+            """;
+        var (targetDll, _) = CompileAssembly("ForwardedTarget", "1.0.0", targetSource);
+        var facadeTree = CSharpSyntaxTree.ParseText("[assembly: System.Runtime.CompilerServices.TypeForwardedTo(typeof(ForwardedNs.ForwardedService))]");
+        var facadeComp = CSharpCompilation.Create(
+            "FacadePkg",
+            [facadeTree],
+            [
+                MetadataReference.CreateFromFile(typeof(object).Assembly.Location),
+                MetadataReference.CreateFromImage(targetDll)
+            ],
+            new CSharpCompilationOptions(OutputKind.DynamicallyLinkedLibrary));
+        using var facadeMs = new MemoryStream();
+        facadeComp.Emit(facadeMs).Success.Should().BeTrue();
+
+        var facadeDir = Path.Combine(_tempRoot, "facade_pkg");
+        Directory.CreateDirectory(facadeDir);
+        var facadeDllPath = Path.Combine(facadeDir, "FacadePkg.dll");
+        var targetDllPath = Path.Combine(facadeDir, "ForwardedTarget.dll");
+        await File.WriteAllBytesAsync(facadeDllPath, facadeMs.ToArray());
+        await File.WriteAllBytesAsync(targetDllPath, targetDll);
+
+        var facadePkg = new ResolvedNuGetPackage(
+            "FacadePkg",
+            "1.0.0",
+            "net8.0",
+            [facadeDllPath],
+            false,
+            DependencyAssemblyPaths: [targetDllPath]);
+        var searchEngine = new RoslynApiSearchEngine(Path.Combine(_tempRoot, "facade_search_cache"));
+        var facadeHits = await searchEngine.SearchPackageAsync(facadePkg, new ApiSearchCriteria(Pattern: "*ForwardedService*"));
+        facadeHits.Should().Contain(h => h.Name.Contains("ForwardedService"));
+    }
+
+    [Fact]
+    public async Task WorkspaceProjectInspector_ReviewFixes()
+    {
+        var repo = Path.Combine(_tempRoot, "inspector_fixes");
+        Directory.CreateDirectory(repo);
+
+        // 1. Multi-TFM conditional PackageReference + .csproj property consumed by Directory.Packages.props
+        //    + standalone ArtifactsPath (without UseArtifactsOutput) + CollectEffectiveTfms partial $(...)
+        var projDir = Path.Combine(repo, "MultiApp");
+        Directory.CreateDirectory(projDir);
+        await File.WriteAllTextAsync(Path.Combine(repo, "Directory.Packages.props"), """
+            <Project>
+              <PropertyGroup><ManagePackageVersionsCentrally>true</ManagePackageVersionsCentrally></PropertyGroup>
+              <ItemGroup Condition="'$(CustomProp)' == 'enabled'">
+                <PackageVersion Include="CondCpmPkg" Version="4.5.6" />
+              </ItemGroup>
+            </Project>
+            """);
+
+        await File.WriteAllTextAsync(Path.Combine(projDir, "MultiApp.csproj"), """
+            <Project Sdk="Microsoft.NET.Sdk">
+              <PropertyGroup>
+                <TargetFrameworks>$(UndefinedExtra);net8.0;net10.0</TargetFrameworks>
+                <CustomProp>enabled</CustomProp>
+                <ArtifactsPath>../custom_artifacts</ArtifactsPath>
+              </PropertyGroup>
+              <ItemGroup Condition="'$(TargetFramework)' == 'net8.0'">
+                <PackageReference Include="Net8OnlyPkg" Version="1.0.0" />
+              </ItemGroup>
+              <ItemGroup Condition="'$(TargetFramework)' == 'net7.0'">
+                <PackageReference Include="Net7ExcludedPkg" Version="1.0.0" />
+              </ItemGroup>
+              <ItemGroup>
+                <PackageReference Include="CondCpmPkg" />
+              </ItemGroup>
+            </Project>
+            """);
+
+        var artifactsObj = Path.Combine(projDir, "..", "custom_artifacts", "obj", "MultiApp");
+        Directory.CreateDirectory(artifactsObj);
+        await File.WriteAllTextAsync(Path.Combine(artifactsObj, "project.assets.json"), "{\"version\":3,\"libraries\":{}}");
+
+        var meta = WorkspaceProjectInspector.Inspect(Path.Combine(projDir, "MultiApp.csproj"), projDir);
+        meta.TargetFrameworks.Should().Equal(["net8.0", "net10.0"]);
+        meta.PackageReferences.Should().Contain(p => p.PackageId == "Net8OnlyPkg" && p.Version == "1.0.0");
+        meta.PackageReferences.Should().NotContain(p => p.PackageId == "Net7ExcludedPkg");
+        meta.PackageReferences.Should().Contain(p => p.PackageId == "CondCpmPkg" && p.Version == "4.5.6");
+        meta.RestoreInfo.IsRestored.Should().BeTrue();
+
+        // 2. ManagePackageVersionsCentrally=false in standalone props dir disables CPM
+        var noCpmDir = Path.Combine(_tempRoot, "standalone_no_cpm");
+        Directory.CreateDirectory(noCpmDir);
+        await File.WriteAllTextAsync(Path.Combine(noCpmDir, "Directory.Build.props"),
+            "<Project><PropertyGroup><ManagePackageVersionsCentrally>false</ManagePackageVersionsCentrally></PropertyGroup></Project>");
+        await File.WriteAllTextAsync(Path.Combine(noCpmDir, "Directory.Packages.props"),
+            "<Project><ItemGroup><PackageVersion Include=\"IgnoredCpm\" Version=\"1.0.0\" /></ItemGroup></Project>");
+        var noCpmMeta = WorkspaceProjectInspector.Inspect(null, noCpmDir);
+        noCpmMeta.CentralPackageVersions.Should().NotContainKey("IgnoredCpm");
+    }
+
     private sealed class LoopbackHttpServer : IDisposable
     {
         private readonly TcpListener _listener;

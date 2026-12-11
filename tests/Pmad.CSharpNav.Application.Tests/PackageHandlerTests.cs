@@ -418,4 +418,80 @@ public sealed class PackageHandlerTests
             return Task.FromResult<DecompiledSource?>(null);
         }
     }
+
+    private sealed class RestoreRequiredDecompiler : IAssemblyDecompiler
+    {
+        public Task<DecompiledSource?> DecompileAsync(IWorkspaceSnapshot? snapshot, DecompileCriteria criteria, CancellationToken ct = default)
+        {
+            if (criteria.Package != null)
+            {
+                return Task.FromResult<DecompiledSource?>(null);
+            }
+            throw new NavException("NUGET_RESTORE_REQUIRED", "Referenced assembly 'MissingPkg' was not found on disk.");
+        }
+    }
+
+    private sealed class FailingSnapshotWorkspace(Exception exceptionToThrow) : ISolutionWorkspace
+    {
+        public string State => "loading";
+        public IWorkspaceSnapshot? TryGetCurrentSnapshot() => null;
+        public WorkspaceRestoreInfo? GetRestoreInfo() => null;
+        public Task<IWorkspaceSnapshot> GetCurrentSnapshotAsync(CancellationToken ct = default) => Task.FromException<IWorkspaceSnapshot>(exceptionToThrow);
+        public Task<IWorkspaceSnapshot> SyncDocumentAsync(string filePath, string? content = null, CancellationToken ct = default) => throw new NotSupportedException();
+        public Task ReloadSolutionAsync(CancellationToken ct = default) => Task.CompletedTask;
+        public Task<WorkspaceStatusResponse> GetStatusAsync(CancellationToken ct = default) => throw new NotSupportedException();
+    }
+
+    [Fact]
+    public async Task ExploreAndDecompileHandlers_PreserveNonStandaloneWorkspaceFailure_AndRestoreRequiredCode()
+    {
+        var loadingWs = new FailingSnapshotWorkspace(new NavException("WORKSPACE_LOADING", "Workspace is currently loading."));
+        var exploreHandler = new ExploreTypeHandler(loadingWs, _explorer, _resolver);
+        Func<Task> exploreAct = () => exploreHandler.HandleAsync(new ExploreTypeRequest(Type: "Missing.CustomType"));
+        (await exploreAct.Should().ThrowAsync<NavException>()).Which.Code.Should().Be("WORKSPACE_LOADING");
+
+        var decompileHandler = new DecompileMemberHandler(loadingWs, _decompiler, _resolver);
+        Func<Task> decompileAct = () => decompileHandler.HandleAsync(new DecompileRequest(Type: "Missing.CustomType"));
+        (await decompileAct.Should().ThrowAsync<NavException>()).Which.Code.Should().Be("WORKSPACE_LOADING");
+
+        // Preserve NUGET_RESTORE_REQUIRED when offline fallback misses
+        _workspace.Snapshot = new FakeWorkspaceSnapshot
+        {
+            RestoreInfo = new WorkspaceRestoreInfo(false, 1, 1, ["App"], [])
+        };
+        _resolver.GlobalPackagesDirectory = "/cache/nuget";
+        var restoreHandler = new DecompileMemberHandler(_workspace, new RestoreRequiredDecompiler(), _resolver);
+        Func<Task> restoreAct = () => restoreHandler.HandleAsync(new DecompileRequest(Assembly: "MissingPkg", Type: "MissingPkg.Client"));
+        var restoreEx = (await restoreAct.Should().ThrowAsync<NavException>()).Which;
+        restoreEx.Code.Should().Be("NUGET_RESTORE_REQUIRED");
+        restoreEx.WorkspaceRestored.Should().BeFalse();
+
+        // Include --member in TYPE_NOT_FOUND target description for --package
+        _resolver.ResolvedPackage = new ResolvedNuGetPackage("Polly", "8.4.2", "net8.0", ["Polly.dll"], false);
+        _decompiler.Result = null;
+        Func<Task> memberMissAct = () => new DecompileMemberHandler(_workspace, _decompiler, _resolver)
+            .HandleAsync(new DecompileRequest(Package: "Polly@8.4.2", Type: "Polly.ResiliencePipeline", Member: "MissingMethod"));
+        (await memberMissAct.Should().ThrowAsync<NavException>()).Which.Message.Should().Contain("Polly.ResiliencePipeline.MissingMethod");
+    }
+
+    [Fact]
+    public async Task SearchApiHandler_EmitsUnrestoredDiagnostics_WithoutPackageResolver_AndIncludesSearchedCandidates()
+    {
+        _workspace.Snapshot = new FakeWorkspaceSnapshot
+        {
+            RestoreInfo = new WorkspaceRestoreInfo(false, 1, 1, ["App"], [])
+        };
+
+        var withoutResolver = new SearchApiHandler(_workspace, _searchEngine, packageResolver: null);
+        var resNoResolver = await withoutResolver.HandleAsync(new SearchApiRequest(Pattern: "MissingApi"));
+        resNoResolver.WorkspaceRestored.Should().BeFalse();
+        resNoResolver.Hint.Should().Contain("dotnet restore").And.Contain("csnav search|inspect|decompile --package");
+
+        _resolver.GlobalPackagesDirectory = "/cache/nuget";
+        _resolver.FallbackPackages.Add(new ResolvedNuGetPackage("Dapper", "2.1.35", "net8.0", ["/cache/nuget/dapper/2.1.35/lib/net8.0/Dapper.dll"], false));
+        var withEmptyCandidate = new SearchApiHandler(_workspace, _searchEngine, _resolver);
+        var resWithCandidate = await withEmptyCandidate.HandleAsync(new SearchApiRequest(Pattern: "MissingApi", Assembly: "Dapper"));
+        resWithCandidate.WorkspaceRestored.Should().BeFalse();
+        resWithCandidate.Hint.Should().Contain("Dapper@2.1.35");
+    }
 }

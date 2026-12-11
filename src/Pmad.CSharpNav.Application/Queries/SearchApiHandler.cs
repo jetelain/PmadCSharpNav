@@ -143,11 +143,12 @@ public sealed class SearchApiHandler
                 : [];
 
             var restoreInfo = snapshot?.RestoreInfo ?? _workspace.GetRestoreInfo();
+            IReadOnlyList<ResolvedNuGetPackage> fallbackCandidates = [];
 
             if (allMatches.Count == 0 && canFallbackExternal && (!string.IsNullOrWhiteSpace(fallbackAsm) || restoreInfo is { IsRestored: false }))
             {
                 var fallbackTypeHint = effectivePattern ?? request.Patterns?.FirstOrDefault(p => !string.IsNullOrWhiteSpace(p));
-                var candidates = await _packageResolver!.ResolveFallbackPackagesOfflineAsync(
+                fallbackCandidates = await _packageResolver!.ResolveFallbackPackagesOfflineAsync(
                     fallbackAsm,
                     fallbackTypeHint,
                     request.Framework,
@@ -159,7 +160,7 @@ public sealed class SearchApiHandler
                 var aggregated = new List<ApiDefinition>();
                 var matchedPackages = new List<ResolvedNuGetPackage>();
 
-                foreach (var candidate in candidates)
+                foreach (var candidate in fallbackCandidates)
                 {
                     var pkgMatches = await _searchEngine.SearchPackageAsync(candidate, fallbackCriteria, ct);
                     if (pkgMatches.Count > 0)
@@ -186,11 +187,18 @@ public sealed class SearchApiHandler
                 }
             }
 
-            if (allMatches.Count == 0 && canFallbackExternal && restoreInfo is { IsRestored: false })
+            if (allMatches.Count == 0 && restoreInfo is { IsRestored: false })
             {
-                nuGetPackagesPath = _packageResolver!.GetGlobalPackagesDirectory(request.WorkingDirectory);
+                nuGetPackagesPath = WorkspaceDiagnosticHelper.ResolveNuGetPackagesPath(_packageResolver, request.WorkingDirectory, snapshot?.SolutionPath);
                 workspaceRestored = false;
-                responseHint = $"{WorkspaceDiagnosticHelper.FormatUnrestoredPrefix(restoreInfo)} Searched NUGET_PACKAGES at '{nuGetPackagesPath}'. {WorkspaceDiagnosticHelper.BuildUnrestoredHint(fallbackAsm)}";
+                var targetDesc = !string.IsNullOrWhiteSpace(effectivePattern) ? $"Symbol '{effectivePattern}'" : "Matching API";
+                var details = WorkspaceDiagnosticHelper.BuildUnrestoredFailureDetails(
+                    targetDesc,
+                    restoreInfo,
+                    fallbackCandidates,
+                    nuGetPackagesPath,
+                    fallbackAsm);
+                responseHint = $"{details} {WorkspaceDiagnosticHelper.BuildUnrestoredHint(fallbackAsm)}".Trim();
             }
         }
 

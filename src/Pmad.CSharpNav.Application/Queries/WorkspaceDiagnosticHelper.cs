@@ -20,19 +20,27 @@ internal static class WorkspaceDiagnosticHelper
         var pkgPlaceholder = !string.IsNullOrWhiteSpace(suggestedPackage)
             ? suggestedPackage.Trim()
             : "<PackageId>";
-        return $"If writable, run 'dotnet restore' followed by 'csnav server reload'. If read-only/offline, pass '--package {pkgPlaceholder}' to inspect/decompile directly from NUGET_PACKAGES.";
+        return $"If writable, run 'dotnet restore' followed by 'csnav server reload'. If read-only/offline, use 'csnav search|inspect|decompile --package {pkgPlaceholder}' to inspect/decompile directly from NUGET_PACKAGES.";
     }
 
-    public static string? ResolveNuGetPackagesPath(INuGetPackageResolver? packageResolver, string? solutionPath)
+    public static string? ResolveNuGetPackagesPath(INuGetPackageResolver? packageResolver, string? solutionPath) =>
+        ResolveNuGetPackagesPath(packageResolver, workingDirectory: null, solutionPath);
+
+    public static string? ResolveNuGetPackagesPath(
+        INuGetPackageResolver? packageResolver,
+        string? workingDirectory,
+        string? solutionPath)
     {
         if (packageResolver == null)
         {
             return null;
         }
 
-        var wsDir = !string.IsNullOrWhiteSpace(solutionPath) && !NavDiscovery.IsStandalone(solutionPath)
-            ? Path.GetDirectoryName(solutionPath)
-            : null;
+        var wsDir = !string.IsNullOrWhiteSpace(workingDirectory)
+            ? workingDirectory
+            : (!string.IsNullOrWhiteSpace(solutionPath) && !NavDiscovery.IsStandalone(solutionPath)
+                ? Path.GetDirectoryName(solutionPath)
+                : null);
         return packageResolver.GetGlobalPackagesDirectory(wsDir);
     }
 
